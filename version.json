@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.81",
+    "version": "R1.1.0.82",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated build.py.\n\u2022 Updated password_unlock_engine.py.\n\u2022 push_to_github: Added smart change detector and automated release description generator.",
-    "date": "2026-11-30 06:29:29"
+    "changelog": "\u2022 Updated merge_dialog.py (def MergeDialog()).",
+    "date": "2026-11-30 12:22:08"
 }

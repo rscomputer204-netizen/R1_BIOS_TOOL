@@ -312,8 +312,8 @@ class MergeDialog(QDialog):
         zones_row = QHBoxLayout()
         zones_row.setSpacing(10)
 
-        # Zone 1 (Base)
-        self._zone1 = _DropZone("FILE 1 — Base")
+        # Zone 1 (Primary File)
+        self._zone1 = _DropZone("PRIMARY FILE")
         self._zone1.clicked.connect(lambda: self._browse(self._zone1))
         self._zone1.file_dropped.connect(self._update_state)
 
@@ -323,8 +323,8 @@ class MergeDialog(QDialog):
         plus.setStyleSheet("color: #00f3ff; font-size: 26px; font-weight: bold;")
         plus.setFixedWidth(28)
 
-        # Zone 2 (Patch / Donor)
-        self._zone2 = _DropZone("FILE 2 — Patch / Donor")
+        # Zone 2 (Secondary File)
+        self._zone2 = _DropZone("SECONDARY FILE")
         self._zone2.clicked.connect(lambda: self._browse(self._zone2))
         self._zone2.file_dropped.connect(self._update_state)
 
@@ -340,8 +340,8 @@ class MergeDialog(QDialog):
         mode_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: bold;")
         self._mode_combo = QComboBox()
         self._mode_combo.addItems([
-            "Append  (File1 + File2)",
-            "Prepend (File2 + File1)",
+            "Append  (Primary + Secondary)",
+            "Prepend (Secondary + Primary)",
         ])
         mode_row.addWidget(mode_lbl)
         mode_row.addWidget(self._mode_combo)
