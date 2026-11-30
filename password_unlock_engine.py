@@ -15,6 +15,16 @@ Architecture:
 """
 
 import os
+import sys
+
+# Ensure both application root and _internal directories are in sys.path
+_app_dir = os.path.dirname(os.path.abspath(__file__))
+if _app_dir not in sys.path:
+    sys.path.insert(0, _app_dir)
+_int_dir = os.path.join(_app_dir, "_internal")
+if os.path.exists(_int_dir) and _int_dir not in sys.path:
+    sys.path.insert(0, _int_dir)
+
 from typing import Dict, Any, Tuple, Optional
 from unlock_engines import get_engine, ENGINES
 from unlock_engines.dell import DellUnlockEngine

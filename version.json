@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.80",
+    "version": "R1.1.0.81",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated password_remover_dialog.py (def PasswordRemoverDialog()).\n\u2022 Updated password_unlock_engine.py (def PasswordUnlockEngine()).\n\u2022 Added new module: __init__.py\n\u2022 Added new module: acer.py\n\u2022 Added new module: asus.py\n\u2022 Added new module: base.py",
-    "date": "2026-11-30 06:05:53"
+    "changelog": "\u2022 Updated build.py.\n\u2022 Updated password_unlock_engine.py.\n\u2022 push_to_github: Added smart change detector and automated release description generator.",
+    "date": "2026-11-30 06:29:29"
 }
