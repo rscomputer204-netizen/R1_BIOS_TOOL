@@ -455,16 +455,19 @@ class PasswordRemoverDialog(QDialog):
         self.lbl_file_name.setText(file_name)
         self.lbl_file_size.setText(f"{file_size / (1024 * 1024):.2f} MB ({file_size:,} bytes)")
 
-        # 3. Detect Brand if currently UNKNOWN
-        if self.target_brand in ("UNKNOWN", "N/A", ""):
-            try:
-                with open(self.current_file, "rb") as f:
-                    header_sample = f.read(min(file_size, 4 * 1024 * 1024))
-                    b = PasswordUnlockEngine.detect_brand(header_sample)
-                    if b != "UNKNOWN":
-                        self.target_brand = b
-            except Exception:
-                pass
+        # 3. Detect Brand across entire firmware image
+        try:
+            with open(self.current_file, "rb") as f:
+                full_bytes = f.read()
+                b = PasswordUnlockEngine.detect_brand(full_bytes)
+                if b != "UNKNOWN":
+                    self.target_brand = b
+        except Exception:
+            pass
+
+        from unlock_engines import get_engine
+        active_engine = get_engine(self.target_brand)
+        engine_module_name = f"unlock_engines/{self.target_brand.lower()}.py"
 
         self.badge_brand.setText(self.target_brand.upper())
 
@@ -484,10 +487,11 @@ class PasswordRemoverDialog(QDialog):
             f"============================================================\n"
             f" [✓] BIOS FILE LOADED SUCCESSFULLY\n"
             f"============================================================\n"
-            f" File:   {file_name}\n"
-            f" Size:   {file_size / (1024 * 1024):.2f} MB ({file_size:,} bytes)\n"
-            f" Brand:  {self.target_brand.upper()}\n\n"
-            f" Status: File is loaded and ready for analysis.\n"
+            f" File:           {file_name}\n"
+            f" Size:           {file_size / (1024 * 1024):.2f} MB ({file_size:,} bytes)\n"
+            f" Detected Brand: {self.target_brand.upper()}\n"
+            f" Active Engine:  {active_engine.__name__} ({engine_module_name})\n\n"
+            f" Status: Brand identified! {self.target_brand.upper()} unlock engine is now ACTIVE.\n"
             f" -> Click '🔍 DETECT PASSWORD' button below to scan for passwords.\n"
             f"============================================================"
         )
@@ -524,6 +528,10 @@ class PasswordRemoverDialog(QDialog):
             brand = result.get("brand", self.target_brand).upper()
             self.badge_brand.setText(brand)
 
+            from unlock_engines import get_engine
+            active_engine = get_engine(brand)
+            engine_module_name = f"unlock_engines/{brand.lower()}.py"
+
             if result.get("detected"):
                 # ── PASSWORD FOUND! ──
                 self.badge_status.setText("🔒 PASSWORD FOUND")
@@ -543,6 +551,7 @@ class PasswordRemoverDialog(QDialog):
                     f" [✓] PASSWORD FOUND IN FIRMWARE BINARY\n"
                     f"============================================================\n"
                     f" Brand:            {brand}\n"
+                    f" Active Engine:    {active_engine.__name__} ({engine_module_name})\n"
                     f" Protection Type:  {result.get('protection_type', 'Hardware/NVRAM Security Lock')}\n"
                     f" Target Offset:    0x{result.get('target_offset', 0):08X}\n"
                     f" Sector Size:      {result.get('sector_size', 4096):,} bytes\n"
