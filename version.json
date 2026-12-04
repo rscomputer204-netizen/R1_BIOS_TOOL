@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.85",
+    "version": "R1.1.0.86",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 main: Updated main UI workflows, background timers, and terminal logging.",
-    "date": "2026-12-04 09:52:44"
+    "changelog": "\u2022 hp_dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.",
+    "date": "2026-12-04 10:12:40"
 }

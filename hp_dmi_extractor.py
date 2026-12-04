@@ -91,13 +91,23 @@ class HPDMIExtractor:
         """Find all occurrences of a GUID and return (offset, data_chunk) pairs."""
         results = []
         start = 0
+        total_len = len(content)
         while True:
             pos = content.find(guid_bytes, start)
             if pos == -1:
                 break
             # Grab data before and after the GUID (NVRAM variables have name before GUID)
             block_start = max(0, pos - 64)
-            block_end = min(len(content), pos + len(guid_bytes) + window)
+            block_end = min(total_len, pos + len(guid_bytes) + window)
+            # When inside a valid EFI variable header, clamp strictly to this variable's payload end
+            # so adjacent variables (e.g. BuildId right before HP_MUD) cannot bleed in or get sliced mid-string.
+            for hdr_off in (44, 48, 60, 32):
+                if pos >= hdr_off and content[pos - hdr_off : pos - hdr_off + 2] == b"\xAA\x55":
+                    name_sz = int.from_bytes(content[pos - 8 : pos - 4], "little")
+                    data_sz = int.from_bytes(content[pos - 4 : pos], "little")
+                    if 2 <= name_sz <= 128 and 1 <= data_sz <= 4096:
+                        block_end = min(total_len, pos + len(guid_bytes) + name_sz + data_sz)
+                    break
             results.append((pos, content[block_start:block_end]))
             start = pos + 1
         return results
@@ -158,6 +168,22 @@ class HPDMIExtractor:
                         return s_upper
         return None
 
+    HP_MODEL_KEYWORDS = (
+        "elitebook", "probook", "zbook", "elitedesk", "eliteone",
+        "prodesk", "proone", "omnibook", "spectre", "envy", "pavilion",
+        "omen", "victus", "dragonfly", "folio", "elite", "stream",
+        "chromebook", "workstation", "notebook", "mini", "tower",
+        "desktop", "laptop",
+    )
+
+    @staticmethod
+    def _has_model_keyword(s_lower: str) -> bool:
+        """Return True only if string contains a complete (non-truncated) HP family keyword."""
+        for kw in HPDMIExtractor.HP_MODEL_KEYWORDS:
+            if re.search(rf'(?<![a-z0-9]){kw}(?![a-z0-9])', s_lower):
+                return True
+        return False
+
     @staticmethod
     def _score_hp_model(s: str) -> float:
         """
@@ -169,20 +195,9 @@ class HPDMIExtractor:
         s_clean = s.strip()
         s_lower = s_clean.lower()
 
-        model_keywords = [
-            "elitebook", "probook", "zbook", "spectre", "envy", "pavilion",
-            "omen", "victus", "dragonfly", "folio", "elite", "stream",
-            "chromebook", "mini", "tower", "desktop", "laptop"
-        ]
-        matched_kw = False
-        for kw in model_keywords:
-            if kw in s_lower:
-                matched_kw = True
-                score += 100.0
-                break
-
-        if not matched_kw:
+        if not HPDMIExtractor._has_model_keyword(s_lower):
             return 0.0
+        score += 100.0
 
         # Commercial generation and model number bonus (e.g. '830 G6', '450 G8', 'G5', 'x360')
         if re.search(r'\b[0-9]{3,4}\s+G[0-9]{1,2}\b', s_clean, re.IGNORECASE):
@@ -215,22 +230,15 @@ class HPDMIExtractor:
         sorted by quality score descending.
         Returns list of (candidate_string, score).
         """
-        model_keywords = [
-            "EliteBook", "ProBook", "ZBook", "Spectre", "Envy", "Pavilion",
-            "Omen", "Victus", "Dragonfly", "Folio", "Elite", "Stream",
-            "Chromebook", "Mini", "Tower", "Desktop", "Laptop",
-        ]
         candidates = []
         seen = set()
         for s in strings:
-            for kw in model_keywords:
-                if kw.lower() in s.lower() and len(s) >= 6:
-                    cleaned = re.sub(r'[^a-zA-Z0-9\s\-\(\)\/_]', '', s).strip()
-                    if cleaned and cleaned not in seen:
-                        seen.add(cleaned)
-                        score = HPDMIExtractor._score_hp_model(cleaned)
-                        candidates.append((cleaned, score))
-                    break
+            if len(s) >= 6 and HPDMIExtractor._has_model_keyword(s.lower()):
+                cleaned = re.sub(r'[^a-zA-Z0-9\s\-\(\)\/_]', '', s).strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    score = HPDMIExtractor._score_hp_model(cleaned)
+                    candidates.append((cleaned, score))
 
         candidates.sort(key=lambda x: x[1], reverse=True)
         return candidates
@@ -733,10 +741,10 @@ class HPDMIExtractor:
             def _rank(b_item):
                 p, blk = b_item
                 ext = cls._extract_from_mud_block(blk)
-                sc = 0
-                if "Serial Number" in ext: sc += 100
-                if "Product Number" in ext: sc += 50
-                if "System Model" in ext: sc += 25
+                sc = 0.0
+                if "Serial Number" in ext: sc += 100.0
+                if "Product Number" in ext: sc += 50.0
+                if "System Model" in ext: sc += 25.0 + max(0.0, cls._score_hp_model(ext["System Model"]))
                 return sc
             mud_blocks.sort(key=_rank, reverse=True)
             for (off, block) in mud_blocks:
@@ -779,7 +787,11 @@ class HPDMIExtractor:
                                     results["Source"]["Board Model"] = "HP_MUD"
                         continue
 
-                    if key not in results["Details"]:
+                    replace_model = (
+                        key == "System Model"
+                        and cls._score_hp_model(val) > cls._score_hp_model(results["Details"].get(key, ""))
+                    )
+                    if key not in results["Details"] or replace_model:
                         loc = cls._locate_field_in_block(block, b_start, val)
                         if loc:
                             s, e, l, enc = loc
