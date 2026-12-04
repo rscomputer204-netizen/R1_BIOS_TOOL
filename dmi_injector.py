@@ -318,6 +318,7 @@ class DMIInjector:
             "HP_FACTORY_CONFIG": "FactoryConfig",
             "HP_BUILD_ID": "BuildId",
             "HP_EMB_LAN": "HpHBMAEmbeddedLanConfig",
+            "HP_HBMA_ADDR": "HpHBMAAddressSubmit",
         }
         if raw_blocks:
             for b_name, b_info in raw_blocks.items():
@@ -793,7 +794,9 @@ class DMIInjector:
                     _log(f"  - <font color='#ff8c00'><b>[WARNING]</b></font> GbE MAC written @ {hx}, checksum verification={fixed_ok}")
                     injected += 1
 
-        # ── B. HP HpHBMAEmbeddedLanConfig & EmbeddedLanConfig EFI Variables ────
+        # ── B. HP HpHBMAEmbeddedLanConfig / EmbeddedLanConfig / HpHBMAAddressSubmit ─
+        hbma_submit_vars = DMIInjector._find_active_efi_vars(data, "HpHBMAAddressSubmit")
+        elan_had_mac = False
         for hp_vname in ("HpHBMAEmbeddedLanConfig", "EmbeddedLanConfig"):
             for hv in DMIInjector._find_active_efi_vars(data, hp_vname):
                 if hv["data_size"] < 7:
@@ -802,6 +805,11 @@ class DMIInjector:
                 if mac_off in written_offs or mac_off + 6 > len(data):
                     continue
                 cur_mac = bytes(data[mac_off : mac_off + 6])
+                if cur_mac not in (b"\x00" * 6, b"\xFF" * 6):
+                    elan_had_mac = True
+                elif gbe_base is None and hbma_submit_vars and target_off != mac_off:
+                    # HBMA-only systems (e.g. EliteBook 840 G8) keep EmbeddedLanConfig all zeros
+                    continue
                 hx = f"<a href='hexjump:///0x{mac_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{mac_off:X}</a>"
                 if cur_mac == mac_6b:
                     _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> {hp_vname} MAC = '{mac_fmt}' intact @ {hx}")
@@ -812,6 +820,27 @@ class DMIInjector:
                     written_offs.add(mac_off)
                     _log(f"  - <font color='#ffd600'><b>[INJECTED HEX]</b></font> {hp_vname} MAC = '{mac_fmt}' @ {hx} (6B)")
                     injected += 1
+
+        for hv in hbma_submit_vars:
+            if hv["data_size"] < 12 or hv["val_off"] in written_offs or hv["val_off"] + 12 > len(data):
+                continue
+            v_off = hv["val_off"]
+            cur_mac1 = bytes(data[v_off : v_off + 6])
+            cur_mac2 = bytes(data[v_off + 6 : v_off + 12])
+            is_blank = cur_mac1 in (b"\x00" * 6, b"\xFF" * 6)
+            if not (is_blank or (gbe_base is None and not elan_had_mac) or target_off == v_off):
+                continue
+            hx = f"<a href='hexjump:///0x{v_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{v_off:X}</a>"
+            if cur_mac1 == mac_6b and cur_mac2 == mac_6b:
+                _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> HpHBMAAddressSubmit MAC = '{mac_fmt}' intact @ {hx}")
+                preserved += 1
+                written_offs.add(v_off)
+            else:
+                data[v_off : v_off + 6] = mac_6b
+                data[v_off + 6 : v_off + 12] = mac_6b
+                written_offs.add(v_off)
+                _log(f"  - <font color='#ffd600'><b>[INJECTED HEX]</b></font> HpHBMAAddressSubmit MAC = '{mac_fmt}' @ {hx} (2x6B)")
+                injected += 1
 
         # ── C. HP_MAC GUID (3F02B9F8-9810-4560-9738-2394020E6FD1) ──────────────
         hp_mac_guid = bytes.fromhex("F8B9023F1098604597382394020E6FD1")

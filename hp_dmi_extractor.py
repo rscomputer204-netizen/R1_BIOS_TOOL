@@ -904,30 +904,38 @@ class HPDMIExtractor:
                         results["Encodings"][d_key] = "ASCII"
                         results["Source"][d_key] = "AMI_DmiVar"
 
-        # ── HP Embedded LAN MAC (HpHBMAEmbeddedLanConfig EFI Variable) ───────
+        # ── HP Embedded / Host-Based LAN MAC EFI Variables ────────────────────
+        def _is_valid_mac6(mb: bytes) -> bool:
+            return (
+                len(mb) == 6
+                and mb not in (b"\x00" * 6, b"\xFF" * 6)
+                and (mb[0] & 0x01) == 0
+                and len(set(mb)) > 2
+                and not all(0x20 <= b <= 0x7E or b == 0x00 for b in mb)
+            )
+
+        def _record_hp_mac(ev: dict, mac_off: int, mac_bytes: bytes, source_name: str, raw_name: str):
+            results["Details"]["MAC Address"] = ":".join(f"{b:02X}" for b in mac_bytes)
+            results["Offsets"]["MAC Address"] = f"0x{mac_off:X}"
+            results["EndOffsets"]["MAC Address"] = f"0x{mac_off + 6:X}"
+            results["Lengths"]["MAC Address"] = 6
+            results["Encodings"]["MAC Address"] = "HEX"
+            results["Source"]["MAC Address"] = source_name
+            results["RawBlocks"][raw_name] = {
+                "start_offset": f"0x{ev['hdr_offset']:X}",
+                "guid_offset": f"0x{ev['guid_offset']:X}",
+                "length": ev["total_len"],
+                "hex": content[ev["hdr_offset"] : ev["hdr_offset"] + ev["total_len"]].hex(),
+                "guid": "HP_TAGS",
+            }
+
         elan_vars = cls._find_efi_vars(content, "HpHBMAEmbeddedLanConfig")
         for ev in elan_vars:
             if ev["data_size"] >= 7:
                 # Byte 0 is flag (0x00), bytes 1..6 are the 6-byte hardware MAC
                 mac_bytes = ev["payload"][1:7]
-                if (mac_bytes not in (b"\x00"*6, b"\xFF"*6)
-                        and (mac_bytes[0] & 0x01) == 0
-                        and len(set(mac_bytes)) > 2):
-                    mac_str = ":".join(f"{b:02X}" for b in mac_bytes)
-                    mac_off = ev["val_offset"] + 1
-                    results["Details"]["MAC Address"] = mac_str
-                    results["Offsets"]["MAC Address"] = f"0x{mac_off:X}"
-                    results["EndOffsets"]["MAC Address"] = f"0x{mac_off + 6:X}"
-                    results["Lengths"]["MAC Address"] = 6
-                    results["Encodings"]["MAC Address"] = "HEX"
-                    results["Source"]["MAC Address"] = "HpHBMAEmbeddedLanConfig"
-                    results["RawBlocks"]["HP_EMB_LAN"] = {
-                        "start_offset": f"0x{ev['hdr_offset']:X}",
-                        "guid_offset": f"0x{ev['guid_offset']:X}",
-                        "length": ev["total_len"],
-                        "hex": content[ev["hdr_offset"] : ev["hdr_offset"] + ev["total_len"]].hex(),
-                        "guid": "HP_TAGS",
-                    }
+                if _is_valid_mac6(mac_bytes):
+                    _record_hp_mac(ev, ev["val_offset"] + 1, mac_bytes, "HpHBMAEmbeddedLanConfig", "HP_EMB_LAN")
                     break
 
         mac_guid = cls.HP_GUIDS["HP_MAC"]
@@ -944,6 +952,17 @@ class HPDMIExtractor:
                 results["Lengths"]["MAC Address"] = 6
                 results["Encodings"]["MAC Address"] = "HEX"
                 results["Source"]["MAC Address"] = "HP_MAC_ADDRESS"
+
+        # Thin-and-light HP models without onboard RJ45 (e.g. EliteBook 840 G8 / 850 G7 / Firefly G7)
+        # store their HP Host-Based MAC Address in HpHBMAAddressSubmit (2x 6-byte MAC + padding).
+        if "MAC Address" not in results["Details"]:
+            for ev in cls._find_efi_vars(content, "HpHBMAAddressSubmit"):
+                if ev["data_size"] >= 12:
+                    mac1 = ev["payload"][0:6]
+                    mac2 = ev["payload"][6:12]
+                    if _is_valid_mac6(mac1) and (mac1 == mac2 or mac2 == b"\x00" * 6):
+                        _record_hp_mac(ev, ev["val_offset"], mac1, "HpHBMAAddressSubmit", "HP_HBMA_ADDR")
+                        break
 
         build = cls._extract_build_id(content)
         for key, val in build.items():
