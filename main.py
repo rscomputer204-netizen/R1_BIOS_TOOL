@@ -4808,7 +4808,7 @@ class DmiSerialLabel(QLabel):
         google_site_act = menu.addAction(f"Find Official {portal['key']} BIOS via Google (No Block)")
         hp_partsurfer_act = None
         if portal["key"] == "HP":
-            hp_partsurfer_act = menu.addAction("Open HP PartSurfer (BOM / Feature Byte)")
+            hp_partsurfer_act = menu.addAction("Open HP PartSurfer (partsurfer.hp.com - Paste Serial)")
         direct_act = menu.addAction(f"Try Direct Serial Lookup ({portal['domain']})")
         asus_laptop_act = None
         if "ASUS" in brand.upper():
@@ -4819,38 +4819,41 @@ class DmiSerialLabel(QLabel):
         if not action:
             return
 
-        import webbrowser
         import urllib.parse
-        clipboard = QApplication.clipboard()
+        win = self.window()
+
+        def _launch(target_url: str, target_name: str):
+            if hasattr(win, "open_support_url_with_serial"):
+                win.open_support_url_with_serial(text, target_url, target_name)
+                return
+            import webbrowser
+            cb = QApplication.clipboard()
+            if cb:
+                cb.setText(text.strip())
+            webbrowser.open(target_url)
 
         if action == copy_act:
-            if clipboard:
-                clipboard.setText(text)
+            cb = QApplication.clipboard()
+            if cb:
+                cb.setText(text.strip())
         elif action == portal_act:
             self.double_clicked.emit(text)
         elif action == google_site_act:
-            if clipboard:
-                clipboard.setText(text)
             target_term = f'"{model}"' if model else text
             query = f"site:{portal['site_domain']} {target_term} bios drivers"
-            webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(query)}")
+            _launch(f"https://www.google.com/search?q={urllib.parse.quote(query)}", f"Google ({portal['site_domain']})")
         elif hp_partsurfer_act and action == hp_partsurfer_act:
-            if clipboard:
-                clipboard.setText(text)
-            webbrowser.open(f"https://partsurfer.hp.com/Search.aspx?searchText={urllib.parse.quote(text)}")
+            _launch("https://partsurfer.hp.com/", "HP PartSurfer")
         elif action == direct_act:
-            if clipboard:
-                clipboard.setText(text)
-            webbrowser.open(portal["direct_tpl"].format(serial=urllib.parse.quote(text)))
+            _launch(portal["direct_tpl"].format(serial=urllib.parse.quote(text)), portal["name"])
         elif asus_laptop_act and action == asus_laptop_act:
-            if clipboard:
-                clipboard.setText(text)
-            webbrowser.open("https://www.asus.com/support/?id=155")
+            _launch("https://www.asus.com/support/?id=155", "ASUS Laptop Support")
         elif action == google_act:
-            if clipboard:
-                clipboard.setText(text)
             target_term = model if model else text
-            webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(brand + ' ' + target_term + ' bios firmware download')}")
+            _launch(
+                f"https://www.google.com/search?q={urllib.parse.quote(brand + ' ' + target_term + ' bios firmware download')}",
+                "Google Search",
+            )
 
 
 class BiosServiceTool(QMainWindow):
@@ -5851,9 +5854,8 @@ class BiosServiceTool(QMainWindow):
                 "padding: 2px 6px;"
             )
 
-    @Slot(str)
-    def _on_dmi_serial_double_clicked(self, serial: str):
-        """Copy serial to clipboard and open a clean, WAF-safe OEM Drivers portal."""
+    def open_support_url_with_serial(self, serial: str, url: str, portal_name: str):
+        """Copy serial to clipboard, open support portal URL, and log status feedback."""
         if not serial or serial in ("N/A", "Unknown", "", "Detecting...", "?"):
             return
 
@@ -5861,6 +5863,21 @@ class BiosServiceTool(QMainWindow):
         clipboard = QApplication.clipboard()
         if clipboard:
             clipboard.setText(clean_sn)
+
+        try:
+            import webbrowser
+            webbrowser.open(url)
+            self.log_to_terminal(f"[ONLINE] Serial '{clean_sn}' copied to clipboard & opened {portal_name} (paste with Ctrl+V).")
+            if hasattr(self, 'statusBar') and self.statusBar():
+                self.statusBar().showMessage(f"Serial '{clean_sn}' copied! Paste (Ctrl+V) in {portal_name}.", 6000)
+        except Exception as e:
+            self.log_to_terminal(f"[ERROR] Failed to launch support portal: {e}")
+
+    @Slot(str)
+    def _on_dmi_serial_double_clicked(self, serial: str):
+        """Copy serial to clipboard and open a clean, WAF-safe OEM Drivers portal."""
+        if not serial or serial in ("N/A", "Unknown", "", "Detecting...", "?"):
+            return
 
         brand = ""
         if hasattr(self, 'dmi_lbl_brand'):
@@ -5871,17 +5888,7 @@ class BiosServiceTool(QMainWindow):
 
         # Open clean landing / drivers portal so browser establishes valid session cookies (avoids Akamai Access Denied / invalidOID=True)
         portal = DmiSerialLabel.resolve_brand_portal(brand)
-        url = portal["safe_url"]
-        portal_name = portal["name"]
-
-        try:
-            import webbrowser
-            webbrowser.open(url)
-            self.log_to_terminal(f"[ONLINE] Serial '{clean_sn}' copied to clipboard & opened {portal_name} (paste with Ctrl+V).")
-            if hasattr(self, 'statusBar') and self.statusBar():
-                self.statusBar().showMessage(f"Serial '{clean_sn}' copied! Paste (Ctrl+V) in {portal_name}.", 6000)
-        except Exception as e:
-            self.log_to_terminal(f"[ERROR] Failed to launch support portal: {e}")
+        self.open_support_url_with_serial(serial, portal["safe_url"], portal["name"])
 
     def _refresh_save_dmi_state(self):
         """
