@@ -4680,29 +4680,48 @@ class DmiSerialLabel(QLabel):
             return self._target_brand
         return "HP"
 
+    _BRAND_PORTALS = [
+        ("DELL",    "Dell Support",     "dell.com/support",        "https://www.dell.com/support/home/en-us",                  "https://www.dell.com/support/home/en-us/product-support/servicetag/{serial}/drivers", "dell.com/support"),
+        ("LENOVO",  "Lenovo Support",   "pcsupport.lenovo.com",    "https://pcsupport.lenovo.com/us/en/",                      "https://pcsupport.lenovo.com/us/en/search?query={serial}",                           "pcsupport.lenovo.com"),
+        ("ACER",    "Acer Support",     "acer.com/support",        "https://www.acer.com/us-en/support/drivers-and-manuals",   "https://www.acer.com/us-en/support/drivers-and-manuals?search={serial}",             "acer.com"),
+        ("ASUS",    "ASUS Support",     "asus.com/support",        "https://www.asus.com/support/download-center/",            "https://www.asus.com/searchresult?searchType=support&searchKey={serial}",            "asus.com"),
+        ("APPLE",   "Apple Support",    "support.apple.com",       "https://support.apple.com/",                               "https://support.apple.com/specs/{serial}",                                           "support.apple.com"),
+        ("MSI",     "MSI Support",      "msi.com/support",         "https://www.msi.com/support",                              "https://www.msi.com/search/{serial}",                                                "msi.com"),
+        ("TOSHIBA", "Dynabook Support", "support.dynabook.com",    "https://support.dynabook.com/",                            "https://support.dynabook.com/support/modelHome?freeText={serial}",                   "support.dynabook.com"),
+        ("DYNABOOK","Dynabook Support", "support.dynabook.com",    "https://support.dynabook.com/",                            "https://support.dynabook.com/support/modelHome?freeText={serial}",                   "support.dynabook.com"),
+        ("SAMSUNG", "Samsung Support",  "samsung.com/support",     "https://www.samsung.com/us/support/",                      "https://www.samsung.com/us/support/search/?searchvalue={serial}",                    "samsung.com"),
+        ("GIGABYTE","Gigabyte Support", "gigabyte.com/support",    "https://www.gigabyte.com/Support",                         "https://www.gigabyte.com/Search?kw={serial}",                                        "gigabyte.com"),
+    ]
+    _DEFAULT_PORTAL = ("HP", "HP Support", "support.hp.com/drivers", "https://support.hp.com/us-en/drivers", "https://partsurfer.hp.com/Search.aspx?searchText={serial}", "support.hp.com")
+
+    @classmethod
+    def resolve_brand_portal(cls, brand_str: str) -> dict:
+        """Return portal metadata dict for a brand without deep WAF-blocked API/redirect URLs."""
+        b_up = (brand_str or "").upper()
+        matched = next((entry for entry in cls._BRAND_PORTALS if entry[0] in b_up), cls._DEFAULT_PORTAL)
+        key, name, domain, safe_url, direct_tpl, site_dom = matched
+        return {
+            "key": key,
+            "name": name,
+            "domain": domain,
+            "safe_url": safe_url,
+            "direct_tpl": direct_tpl,
+            "site_domain": site_dom,
+        }
+
+    def get_current_model(self) -> str:
+        """Return detected System Model from main window if valid, else empty string."""
+        win = self.window()
+        if hasattr(win, 'dmi_lbl_model'):
+            m = win.dmi_lbl_model.text().strip()
+            if m and m not in ("N/A", "Unknown", "", "Detecting...", "?"):
+                return m
+        return ""
+
     def get_brand_portal_info(self):
-        """Returns (Portal Name, Portal Domain / Description) based on current brand."""
-        brand_raw = self.get_current_brand().upper()
-        if "DELL" in brand_raw:
-            return "Dell Support", "dell.com/support"
-        elif "LENOVO" in brand_raw:
-            return "Lenovo Support", "pcsupport.lenovo.com/sg/en"
-        elif "ACER" in brand_raw:
-            return "Acer Support", "acer.com/support"
-        elif "ASUS" in brand_raw:
-            return "ASUS Support", "asus.com/searchresult"
-        elif "APPLE" in brand_raw:
-            return "Apple Support", "support.apple.com"
-        elif "MSI" in brand_raw:
-            return "MSI Support", "msi.com/support"
-        elif "TOSHIBA" in brand_raw or "DYNABOOK" in brand_raw:
-            return "Dynabook Support", "support.dynabook.com"
-        elif "SAMSUNG" in brand_raw:
-            return "Samsung Support", "samsung.com/support"
-        elif "GIGABYTE" in brand_raw:
-            return "Gigabyte Support", "gigabyte.com/support"
-        else:
-            return "HP Support", "support.hp.com"
+        """Returns (Portal Name, Portal Domain) based on current brand."""
+        p = self.resolve_brand_portal(self.get_current_brand())
+        return p["name"], p["domain"]
 
     def set_serial_value(self, val: str, brand: str = ""):
         if brand and brand not in ("N/A", "Unknown", "", "Detecting...", "?"):
@@ -4716,7 +4735,7 @@ class DmiSerialLabel(QLabel):
         if is_valid:
             portal_name, _ = self.get_brand_portal_info()
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip(f"Double-click to open {portal_name} (Serial copied to clipboard)\nRight-click for options")
+            self.setToolTip(f"Double-click to open {portal_name} (Serial copied to clipboard; paste with Ctrl+V)\nRight-click for Google/PartSurfer/Direct options")
             self.setStyleSheet("""
                 QLabel#DmiSerialLabel {
                     color: #4cd3e3;
@@ -4781,31 +4800,57 @@ class DmiSerialLabel(QLabel):
                 color: #ffffff;
             }
         """)
-        portal_name, portal_domain = self.get_brand_portal_info()
+        brand = self.get_current_brand()
+        portal = self.resolve_brand_portal(brand)
+        model = self.get_current_model()
         copy_act = menu.addAction(f"Copy Serial ({text})")
-        portal_act = menu.addAction(f"Open {portal_name} ({portal_domain})")
+        portal_act = menu.addAction(f"Open {portal['name']} ({portal['domain']} - Paste Serial)")
+        google_site_act = menu.addAction(f"Find Official {portal['key']} BIOS via Google (No Block)")
+        hp_partsurfer_act = None
+        if portal["key"] == "HP":
+            hp_partsurfer_act = menu.addAction("Open HP PartSurfer (BOM / Feature Byte)")
+        direct_act = menu.addAction(f"Try Direct Serial Lookup ({portal['domain']})")
         asus_laptop_act = None
-        if "ASUS" in self.get_current_brand().upper():
+        if "ASUS" in brand.upper():
             asus_laptop_act = menu.addAction("Open ASUS Laptop Support (id=155)")
-        google_act = menu.addAction("Search Drivers on Google")
+        google_act = menu.addAction("Search BIOS / Drivers on Google (All Sites)")
 
         action = menu.exec(self.mapToGlobal(pos))
+        if not action:
+            return
+
+        import webbrowser
+        import urllib.parse
+        clipboard = QApplication.clipboard()
+
         if action == copy_act:
-            clipboard = QApplication.clipboard()
             if clipboard:
                 clipboard.setText(text)
         elif action == portal_act:
             self.double_clicked.emit(text)
+        elif action == google_site_act:
+            if clipboard:
+                clipboard.setText(text)
+            target_term = f'"{model}"' if model else text
+            query = f"site:{portal['site_domain']} {target_term} bios drivers"
+            webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(query)}")
+        elif hp_partsurfer_act and action == hp_partsurfer_act:
+            if clipboard:
+                clipboard.setText(text)
+            webbrowser.open(f"https://partsurfer.hp.com/Search.aspx?searchText={urllib.parse.quote(text)}")
+        elif action == direct_act:
+            if clipboard:
+                clipboard.setText(text)
+            webbrowser.open(portal["direct_tpl"].format(serial=urllib.parse.quote(text)))
         elif asus_laptop_act and action == asus_laptop_act:
-            import webbrowser
-            clipboard = QApplication.clipboard()
             if clipboard:
                 clipboard.setText(text)
             webbrowser.open("https://www.asus.com/support/?id=155")
         elif action == google_act:
-            import webbrowser, urllib.parse
-            brand = self.get_current_brand()
-            webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(brand + ' ' + text + ' bios firmware download')}")
+            if clipboard:
+                clipboard.setText(text)
+            target_term = model if model else text
+            webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(brand + ' ' + target_term + ' bios firmware download')}")
 
 
 class BiosServiceTool(QMainWindow):
@@ -5808,16 +5853,15 @@ class BiosServiceTool(QMainWindow):
 
     @Slot(str)
     def _on_dmi_serial_double_clicked(self, serial: str):
-        """Handle double-click on DMI serial number: copy to clipboard and open HP / OEM support portal."""
+        """Copy serial to clipboard and open a clean, WAF-safe OEM Drivers portal."""
         if not serial or serial in ("N/A", "Unknown", "", "Detecting...", "?"):
             return
 
-        # 1. Copy serial directly to clipboard for instant pasting
+        clean_sn = serial.strip()
         clipboard = QApplication.clipboard()
         if clipboard:
-            clipboard.setText(serial)
+            clipboard.setText(clean_sn)
 
-        # 2. Determine target brand portal
         brand = ""
         if hasattr(self, 'dmi_lbl_brand'):
             brand = self.dmi_lbl_brand.text().strip().upper()
@@ -5825,59 +5869,17 @@ class BiosServiceTool(QMainWindow):
             if hasattr(self, 'dmi_lbl_serial') and hasattr(self.dmi_lbl_serial, 'get_current_brand'):
                 brand = self.dmi_lbl_serial.get_current_brand().upper()
 
-        if "DELL" in brand:
-            url = f"https://www.dell.com/support/home/en-us/product-support/servicetag/{serial}/drivers"
-            portal_name = "Dell Support"
-        elif "LENOVO" in brand:
-            clean_sn = serial.strip()
-            portal_name = "Lenovo Support"
-            url = None
-            try:
-                import urllib.request
-                import json
-                api_url = f"https://pcsupport.lenovo.com/us/en/api/v4/mse/getproducts?productId={clean_sn}"
-                req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
-                resp = urllib.request.urlopen(req, timeout=3)
-                data = json.loads(resp.read().decode('utf-8'))
-                if data and isinstance(data, list) and len(data) > 0 and 'Id' in data[0]:
-                    prod_id = str(data[0]['Id']).strip().lower()
-                    url = f"https://pcsupport.lenovo.com/sg/en/products/{prod_id}/warranty/upgrade?upgrade=true"
-            except Exception:
-                pass
-            if not url:
-                url = f"https://pcsupport.lenovo.com/sg/en/warranty-lookup?sn={clean_sn}"
-        elif "ACER" in brand:
-            url = f"https://www.acer.com/us-en/support/drivers-and-manuals?search={serial}"
-            portal_name = "Acer Support"
-        elif "ASUS" in brand:
-            url = f"https://www.asus.com/searchresult?searchType=support&searchKey={serial}"
-            portal_name = "ASUS Support"
-        elif "APPLE" in brand:
-            url = f"https://support.apple.com/specs/{serial}"
-            portal_name = "Apple Support"
-        elif "MSI" in brand:
-            url = f"https://www.msi.com/search/{serial}"
-            portal_name = "MSI Support"
-        elif "TOSHIBA" in brand or "DYNABOOK" in brand:
-            url = f"https://support.dynabook.com/support/modelHome?freeText={serial}"
-            portal_name = "Dynabook Support"
-        elif "SAMSUNG" in brand:
-            url = f"https://www.samsung.com/us/support/search/?searchvalue={serial}"
-            portal_name = "Samsung Support"
-        elif "GIGABYTE" in brand:
-            url = f"https://www.gigabyte.com/Search?kw={serial}"
-            portal_name = "Gigabyte Support"
-        else:
-            # HP Support (Primary / Default) - query parameter automatically populates search & resolves device
-            url = f"https://support.hp.com/us-en/search?q={serial}"
-            portal_name = "HP Support"
+        # Open clean landing / drivers portal so browser establishes valid session cookies (avoids Akamai Access Denied / invalidOID=True)
+        portal = DmiSerialLabel.resolve_brand_portal(brand)
+        url = portal["safe_url"]
+        portal_name = portal["name"]
 
         try:
             import webbrowser
             webbrowser.open(url)
-            self.log_to_terminal(f"[ONLINE] Serial '{serial}' copied to clipboard & opened {portal_name}.")
+            self.log_to_terminal(f"[ONLINE] Serial '{clean_sn}' copied to clipboard & opened {portal_name} (paste with Ctrl+V).")
             if hasattr(self, 'statusBar') and self.statusBar():
-                self.statusBar().showMessage(f"Serial '{serial}' copied to clipboard! Opening {portal_name}...", 5000)
+                self.statusBar().showMessage(f"Serial '{clean_sn}' copied! Paste (Ctrl+V) in {portal_name}.", 6000)
         except Exception as e:
             self.log_to_terminal(f"[ERROR] Failed to launch support portal: {e}")
 
