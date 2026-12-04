@@ -144,12 +144,22 @@ class DMIExtractor:
                 for s in strings:
                     decoded = DMIExtractor.clean_string(s)
                     if decoded and len(decoded) >= 4:
-                        # HP Feature Byte - STRICTLY ONLY FOR HP
-                        if brand == "HP" and re.match(r'^[A-Za-z0-9\+\/]{10,}={0,2}$', decoded) and len(decoded) > 20:
-                            if "Feature Byte" not in results["Details"]:
-                                results["Details"]["Feature Byte"] = decoded
-                                off = content.find(s, start)
-                                if off != -1: results["Offsets"]["Feature Byte"] = f"0x{off:X}"
+                        # HP Feature Byte fallback in NVRAM - strictly require FBYTE# or .XX suffix
+                        if brand == "HP":
+                            raw_ascii = s.decode('ascii', errors='ignore').strip() if b'\x00' not in s else s.decode('utf-16le', errors='ignore').strip()
+                            if raw_ascii.startswith("FBYTE#"):
+                                fb_val = raw_ascii[6:].rstrip(";").strip()
+                                if len(fb_val) >= 12 and re.search(r'\.[A-Za-z0-9]{2}$', fb_val):
+                                    if "Feature Byte" not in results["Details"]:
+                                        results["Details"]["Feature Byte"] = fb_val
+                                        off = content.find(s, start)
+                                        if off != -1: results["Offsets"]["Feature Byte"] = f"0x{off + 6:X}"
+                            elif re.match(r'^[A-Za-z0-9]{12,90}\.[A-Za-z0-9]{2}$', raw_ascii):
+                                if not any(w in raw_ascii.lower() for w in ("http", "setup", "driver", "efi", "inf", "dll", "exe", "com")):
+                                    if "Feature Byte" not in results["Details"]:
+                                        results["Details"]["Feature Byte"] = raw_ascii
+                                        off = content.find(s, start)
+                                        if off != -1: results["Offsets"]["Feature Byte"] = f"0x{off:X}"
                         
                         # Dell Service Tag fallback inside NVRAM - STRICTLY ONLY FOR DELL
                         elif brand == "Dell" and _DellDMIExtractor.is_valid_service_tag(decoded):
@@ -387,33 +397,48 @@ class DMIExtractor:
         return "N/A"
 
     @staticmethod
+    def _is_valid_gbe_bank(content: bytes, bank_off: int) -> bool:
+        """Verify Intel GbE 4KB NVM bank checksum: sum of first 64 words (0x00..0x3F) & 0xFFFF == 0xBABA."""
+        if bank_off < 0 or bank_off + 0x80 > len(content):
+            return False
+        words = struct.unpack_from("<64H", content, bank_off)
+        return (sum(words) & 0xFFFF) == 0xBABA
+
+    @staticmethod
     def extract_mac_address(content: bytes, regions: dict = None, brand: str = None) -> list:
         """
-        Locates hardware LAN MAC address across GbE region, EFI variables, and brand NVRAM structures.
-        Returns list of dicts: [{'mac': str, 'offset': str, 'location': str, 'type': 'primary'|'secondary', 'encoding': 'HEX'|'ASCII'}]
+        Locates hardware LAN MAC address across Intel GbE region (with 0xBABA checksum validation),
+        HP HpHBMAEmbeddedLanConfig / HP_MAC, Dell LOM_MAC / DVAR, and text MAC slots.
+        Returns list of dicts: [{'mac': str, 'offset': str, 'location': str, 'type': 'primary'|'secondary', 'encoding': 'HEX'|'ASCII'|'ASCII_HEX12'}]
         """
         results = []
         seen_offsets = set()
 
-        def is_valid_mac(b: bytes) -> bool:
+        def is_valid_mac(b: bytes, allow_dummy_intel: bool = False) -> bool:
             if len(b) != 6: return False
             if b in (b'\x00'*6, b'\xff'*6): return False
+            if not allow_dummy_intel and b == b'\x88\x88\x88\x88\x87\x88':
+                return False
             if b[0] & 1 != 0: return False  # Multicast bit must be 0 (unicast only)
             if b[:3] in (b'\x00\x00\x00', b'\xff\xff\xff'): return False
             if b[-3:] in (b'\x00\x00\x00', b'\xff\xff\xff'): return False
             if len(set(b)) <= 2: return False
+            # Reject ASCII headers masquerading as MAC (e.g. "$CPD/\x00", "NVAR..", "AA55..")
+            if b.startswith(b"$") or b.startswith(b"NVAR") or b.startswith(b"\xAA\x55"):
+                return False
             return True
 
-        # 1. GbE Region Check (Primary for Intel platforms across ALL brands)
+        # 1. Intel GbE Region Check (STRICT: Only when Flash Descriptor or regions defines GbE!)
         gbe_off = None
+        gbe_size = 0
         if regions:
             for r_k, r_v in regions.items():
                 if str(r_k).lower() in ("gbe", "gbe_region"):
                     gbe_off = r_v.get("offset")
+                    gbe_size = r_v.get("size", 0x2000)
                     break
 
         if gbe_off is None:
-            # Check Intel Flash Descriptor Region 3 (GbE)
             fd_idx = content.find(b"\x5A\xA5\xF0\x0F")
             if fd_idx != -1 and fd_idx >= 0x10:
                 try:
@@ -426,67 +451,52 @@ class DMIExtractor:
                         limit_raw = (reg_val >> 16) & 0x7FFF
                         if limit_raw >= base_raw and limit_raw > 0:
                             gbe_off = base_raw << 12
+                            gbe_size = ((limit_raw + 1) << 12) - gbe_off
                 except Exception:
                     pass
 
+        # Fallback ONLY if a 0xBABA-checksummed Intel GbE bank actually exists at standard GbE offsets
         if gbe_off is None:
-            # Heuristic standard GbE offsets
-            for cand in [0x1000, 0x2000, 0x3000]:
-                if cand + 6 <= len(content) and is_valid_mac(content[cand:cand+6]):
-                    gbe_off = cand
+            for cand_bank in [0x1000, 0x2000, 0x3000]:
+                if DMIExtractor._is_valid_gbe_bank(content, cand_bank) and is_valid_mac(content[cand_bank:cand_bank+6]):
+                    gbe_off = cand_bank
+                    gbe_size = 0x1000
                     break
 
         if gbe_off is not None and gbe_off + 6 <= len(content):
-            cand = content[gbe_off : gbe_off + 6]
-            if is_valid_mac(cand):
-                mac_str = ':'.join(f"{b:02X}" for b in cand)
-                results.append({
-                    "mac": mac_str,
-                    "offset": f"0x{gbe_off:X}",
-                    "location": "GbE",
-                    "type": "primary",
-                    "encoding": "HEX"
-                })
-                seen_offsets.add(gbe_off)
+            banks = [gbe_off]
+            if gbe_size >= 0x2000 and gbe_off + 0x1006 <= len(content):
+                banks.append(gbe_off + 0x1000)
 
-        # 2. HP Specific: EmbeddedLanConfig & HP_MAC GUID
-        hp_elan = b"E\x00m\x00b\x00e\x00d\x00d\x00e\x00d\x00L\x00a\x00n\x00C\x00o\x00n\x00f\x00i\x00g"
-        idx = 0
-        while True:
-            idx = content.find(hp_elan, idx)
-            if idx == -1: break
-            w_start = idx + len(hp_elan)
-            window = content[w_start : w_start + 64]
-            w_i = 0
-            while w_i < len(window) and window[w_i] == 0:
-                w_i += 1
-            if w_i + 6 <= len(window):
-                c_b = window[w_i : w_i + 6]
-                if is_valid_mac(c_b):
-                    actual_off = w_start + w_i
-                    if actual_off not in seen_offsets:
-                        mac_str = ':'.join(f"{b:02X}" for b in c_b)
-                        m_type = "primary" if not results else "secondary"
-                        results.append({
-                            "mac": mac_str,
-                            "offset": f"0x{actual_off:X}",
-                            "location": "BIOS",
-                            "type": m_type,
-                            "encoding": "HEX"
-                        })
-                        seen_offsets.add(actual_off)
-            idx += len(hp_elan)
+            # Check valid 0xBABA banks first, then fallback to non-checksummed GbE bank
+            ordered_banks = sorted(banks, key=lambda b: (DMIExtractor._is_valid_gbe_bank(content, b), is_valid_mac(content[b:b+6])), reverse=True)
+            for b_off in ordered_banks:
+                cand = content[b_off : b_off + 6]
+                if is_valid_mac(cand) and b_off not in seen_offsets:
+                    mac_str = ':'.join(f"{b:02X}" for b in cand)
+                    m_type = "primary" if not results else "secondary"
+                    results.append({
+                        "mac": mac_str,
+                        "offset": f"0x{b_off:X}",
+                        "location": "GbE",
+                        "type": m_type,
+                        "encoding": "HEX"
+                    })
+                    seen_offsets.add(b_off)
 
-        # 3. Dell Specific: LOM MAC in DVAR
-        for lom_sig in [b"LOM_MAC", b"PassthroughMAC", b"LOM MAC"]:
-            l_idx = 0
+        # 2. HP Specific: HpHBMAEmbeddedLanConfig & EmbeddedLanConfig EFI variables
+        for hp_sig_str in ["HpHBMAEmbeddedLanConfig\x00", "EmbeddedLanConfig\x00"]:
+            hp_elan = hp_sig_str.encode("utf-16le")
+            idx = 0
             while True:
-                l_idx = content.find(lom_sig, l_idx)
-                if l_idx == -1: break
-                w_start = l_idx + len(lom_sig)
-                window = content[w_start : w_start + 32]
+                idx = content.find(hp_elan, idx)
+                if idx == -1: break
+                # Verify EFI variable header when possible (NameSize + DataSize precedes GUID)
+                w_start = idx + len(hp_elan)
+                window = content[w_start : w_start + 64]
+                # Skip leading 0x00 flag byte(s) in HpHBMAEmbeddedLanConfig (layout: 00 <6-byte MAC>)
                 w_i = 0
-                while w_i < len(window) and window[w_i] in (0x00, 0x20, 0x3A, 0x3D): # null, space, colon, equals
+                while w_i < min(8, len(window)) and window[w_i] == 0:
                     w_i += 1
                 if w_i + 6 <= len(window):
                     c_b = window[w_i : w_i + 6]
@@ -503,14 +513,64 @@ class DMIExtractor:
                                 "encoding": "HEX"
                             })
                             seen_offsets.add(actual_off)
+                idx += len(hp_elan)
+
+        # 3. Dell Specific: LOM MAC in DVAR (both 6-byte HEX and 12-char ASCII hex)
+        for lom_sig in [b"LOM_MAC", b"PassthroughMAC", b"LOM MAC"]:
+            l_idx = 0
+            while True:
+                l_idx = content.find(lom_sig, l_idx)
+                if l_idx == -1: break
+                w_start = l_idx + len(lom_sig)
+                window = content[w_start : w_start + 32]
+                w_i = 0
+                while w_i < len(window) and window[w_i] in (0x00, 0x20, 0x3A, 0x3D):
+                    w_i += 1
+                # Check 12-char ASCII MAC first
+                asc_m = re.match(rb'([0-9A-Fa-f]{12})(?![0-9A-Fa-f])', window[w_i:w_i+14])
+                if asc_m:
+                    raw_hex = asc_m.group(1).decode('ascii').upper()
+                    c_b = bytes.fromhex(raw_hex)
+                    if is_valid_mac(c_b):
+                        actual_off = w_start + w_i
+                        if actual_off not in seen_offsets:
+                            mac_str = ':'.join(raw_hex[i:i+2] for i in range(0, 12, 2))
+                            m_type = "primary" if not results else "secondary"
+                            results.append({
+                                "mac": mac_str,
+                                "offset": f"0x{actual_off:X}",
+                                "location": "BIOS",
+                                "type": m_type,
+                                "encoding": "ASCII_HEX12"
+                            })
+                            seen_offsets.add(actual_off)
+                elif w_i + 6 <= len(window):
+                    c_b = window[w_i : w_i + 6]
+                    if is_valid_mac(c_b):
+                        actual_off = w_start + w_i
+                        if actual_off not in seen_offsets:
+                            mac_str = ':'.join(f"{b:02X}" for b in c_b)
+                            m_type = "primary" if not results else "secondary"
+                            results.append({
+                                "mac": mac_str,
+                                "offset": f"0x{actual_off:X}",
+                                "location": "BIOS",
+                                "type": m_type,
+                                "encoding": "HEX"
+                            })
+                            seen_offsets.add(actual_off)
                 l_idx += len(lom_sig)
 
-        # 4. Text-Formatted MAC Address Scanner (ASCII & UTF-16LE)
-        mac_regex = re.compile(rb'([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})')
+        # 4. Text-Formatted MAC Address Scanner (ASCII)
+        mac_regex = re.compile(rb'(?<![0-9A-Fa-f])([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})(?![0-9A-Fa-f])')
         for match in mac_regex.finditer(content):
             matched_bytes = match.group(0)
             m_str = matched_bytes.decode('ascii', errors='ignore').replace('-', ':').upper()
-            if m_str not in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+            try:
+                raw_b = bytes.fromhex(m_str.replace(':', ''))
+            except Exception:
+                continue
+            if is_valid_mac(raw_b):
                 m_off = match.start()
                 if m_off not in seen_offsets:
                     m_type = "primary" if not results else "secondary"
@@ -574,35 +634,47 @@ class DMIExtractor:
             b'CZC', b'JP', b'JPH', b'BRG', b'CNF', b'6CM', b'INI', b'TW'
         ]
         
-        # Extract Serial Number
+        # Extract Serial Number (require boundary and non-pure-hex to avoid MAC var substrings)
         for pref in hp_prefixes:
             # ASCII search
-            match = re.search(re.escape(pref) + rb'[A-Z0-9]{7,10}', content)
-            if match:
-                results["Details"]["Serial Number"] = match.group(0).decode('ascii')
-                results["Offsets"]["Serial Number"] = f"0x{match.start():X}"
-                break
-            # UTF-16 search
-            u16_pref = pref.decode('ascii').encode('utf-16le')
-            match = re.search(re.escape(u16_pref) + rb'(?:[A-Z0-9\x00]{14,20})', content)
-            if match:
-                decoded = match.group(0).decode('utf-16le', errors='ignore').split('\x00')[0].strip()
-                if len(decoded) >= 10:
-                    results["Details"]["Serial Number"] = decoded
+            for match in re.finditer(rb'(?<![A-Za-z0-9])' + re.escape(pref) + rb'[A-Z0-9]{7,10}(?![A-Za-z0-9])', content):
+                cand = match.group(0).decode('ascii')
+                if not re.match(r'^[0-9A-F]+$', cand):
+                    results["Details"]["Serial Number"] = cand
                     results["Offsets"]["Serial Number"] = f"0x{match.start():X}"
                     break
+            if "Serial Number" in results["Details"]:
+                break
+            # UTF-16 search (must not be preceded by another UTF-16LE alphanumeric char)
+            u16_pref = pref.decode('ascii').encode('utf-16le')
+            for match in re.finditer(re.escape(u16_pref) + rb'(?:[A-Z0-9]\x00){7,10}', content):
+                ms = match.start()
+                if ms >= 2:
+                    prev_ch = content[ms - 2] | (content[ms - 1] << 8)
+                    if (48 <= prev_ch <= 57) or (65 <= prev_ch <= 90) or (97 <= prev_ch <= 122):
+                        continue
+                decoded = match.group(0).decode('utf-16le', errors='ignore').split('\x00')[0].strip()
+                if len(decoded) >= 10 and not re.match(r'^[0-9A-F]+$', decoded):
+                    results["Details"]["Serial Number"] = decoded
+                    results["Offsets"]["Serial Number"] = f"0x{ms:X}"
+                    break
+            if "Serial Number" in results["Details"]:
+                break
 
         # HP Metadata
         patterns = {
-            "Board ID": rb'BID\s*([A-Z0-9]{4,6})',
-            "Feature Byte": rb'Feature Byte:?\s*([A-Za-z0-9\+\/]{10,})',
-            "Product Number": rb'([A-Z0-9]{7}#[A-Z0-9]{3})'
+            "Board ID": rb'(?<![A-Za-z])BID\s*[:=\s]\s*([A-Z0-9]{4,6})',
+            "Feature Byte": rb'FBYTE#([A-Za-z0-9]{8,100}\.[A-Za-z0-9]{2}(?:\s+[A-Za-z0-9]{4,100}\.[A-Za-z0-9]{2})*)',
+            "Product Number": rb'(?<![A-Za-z0-9#])([A-Z0-9]{6,8}#[A-Z]{3})(?![A-Za-z0-9#])'
         }
         for key, pattern in patterns.items():
             match = re.search(pattern, content, re.IGNORECASE)
-            if match:
-                results["Details"][key] = match.group(1).decode('ascii', errors='ignore').strip()
-                results["Offsets"][key] = f"0x{match.start():X}"
+            if match and key not in results["Details"]:
+                val_dec = " ".join(match.group(1).decode('ascii', errors='ignore').split())
+                if val_dec.upper().startswith("BUILDID"):
+                    continue
+                results["Details"][key] = val_dec
+                results["Offsets"][key] = f"0x{match.start(1):X}"
                 
         # HP System Model
         model_match = re.search(rb'(HP\s+(?:EliteBook|ProBook|ZBook|Spectre|Envy|Pavilion|Omen|Victus|Dragonfly|Folio)[^\x00\r\n]+)', content, re.IGNORECASE)
@@ -864,9 +936,18 @@ class DMIExtractor:
                         for p in parts:
                             cleaned = DMIExtractor.clean_string(p)
                             if cleaned and len(cleaned) > 4:
-                                # Strict validation to prevent garbage UUIDs like 'hwinvcmpSysD'
+                                # Strict validation to prevent garbage UUIDs / Feature Bytes / Build Numbers
                                 if label_str == "UUID":
                                     if not re.match(r'^[A-F0-9]{32}$', cleaned, re.IGNORECASE) and not re.match(r'^[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$', cleaned, re.IGNORECASE):
+                                        continue
+                                elif label_str == "Feature Byte":
+                                    if not re.match(r'^[A-Za-z0-9]{10,90}\.[A-Za-z0-9]{2}$', p.decode('ascii', errors='ignore').strip()):
+                                        continue
+                                elif label_str == "Board ID":
+                                    if not re.match(r'^[A-Z0-9]{4,8}$', cleaned):
+                                        continue
+                                elif label_str == "Build Number":
+                                    if not re.match(r'^[A-Z0-9]{6,15}#[A-Z0-9#]{3,}$', p.decode('ascii', errors='ignore').strip()):
                                         continue
                                 
                                 # Avoid matching the label itself or generic "None/N/A"
@@ -978,25 +1059,78 @@ class DMIExtractor:
 
             # ── Universal Hardware MAC Address Discovery ─────────────────────────
             mac_entries = DMIExtractor.extract_mac_address(content, regions=regions, brand=brand)
-            if mac_entries:
-                primary_mac = mac_entries[0]
-                results["Details"]["MAC Address"] = primary_mac["mac"]
-                results["Offsets"]["MAC Address"] = primary_mac["offset"]
-                results["Regions"]["MAC Address"] = primary_mac.get("location", "GbE")
-                results["Encodings"]["MAC Address"] = primary_mac.get("encoding", "HEX")
 
-                if "AllOccurrences" not in results:
-                    results["AllOccurrences"] = {}
+            if "AllOccurrences" not in results:
+                results["AllOccurrences"] = {}
+
+            existing_mac = results["Details"].get("MAC Address")
+            existing_mac_off = results["Offsets"].get("MAC Address")
+            existing_mac_enc = results["Encodings"].get("MAC Address", "HEX")
+
+            if existing_mac and existing_mac_off:
                 if "MAC Address" not in results["AllOccurrences"]:
                     results["AllOccurrences"]["MAC Address"] = []
-                for me in mac_entries:
+                # Record existing brand-native MAC occurrence (e.g., Dell DVAR ASCII_HEX12 or HP HpHBMAEmbeddedLanConfig)
+                try:
+                    ex_off_i = int(str(existing_mac_off), 16) if str(existing_mac_off).startswith("0x") else int(existing_mac_off)
+                except Exception:
+                    ex_off_i = -1
+                seen_mac_offs = {
+                    int(str(o.get("offset", "0")), 16) if str(o.get("offset", "")).startswith("0x") else -1
+                    for o in results["AllOccurrences"]["MAC Address"]
+                }
+                if ex_off_i != -1 and ex_off_i not in seen_mac_offs:
+                    norm_enc = existing_mac_enc
+                    if norm_enc.upper() == "ASCII" and results.get("Lengths", {}).get("MAC Address") == 12:
+                        norm_enc = "ASCII_HEX12"
+                        results["Encodings"]["MAC Address"] = "ASCII_HEX12"
                     results["AllOccurrences"]["MAC Address"].append({
-                        "value": me["mac"],
-                        "offset": me["offset"],
-                        "location": me.get("location", "GbE"),
-                        "type": me.get("type", "primary"),
-                        "encoding": me.get("encoding", "HEX")
+                        "value": existing_mac,
+                        "offset": existing_mac_off,
+                        "location": "BIOS",
+                        "type": "secondary" if (mac_entries and mac_entries[0].get("location") == "GbE") else "primary",
+                        "encoding": norm_enc
                     })
+
+            if mac_entries:
+                if "MAC Address" not in results["AllOccurrences"]:
+                    results["AllOccurrences"]["MAC Address"] = []
+                seen_mac_offs = set()
+                for o in results["AllOccurrences"]["MAC Address"]:
+                    try:
+                        seen_mac_offs.add(int(str(o.get("offset", "0")), 16) if str(o.get("offset", "")).startswith("0x") else -1)
+                    except Exception:
+                        pass
+
+                primary_mac = mac_entries[0]
+                # Set primary to GbE if GbE was found, or if no brand-native MAC was found yet
+                if primary_mac.get("location") == "GbE" or not existing_mac:
+                    results["Details"]["MAC Address"] = primary_mac["mac"]
+                    results["Offsets"]["MAC Address"] = primary_mac["offset"]
+                    results["Regions"]["MAC Address"] = primary_mac.get("location", "GbE")
+                    results["Encodings"]["MAC Address"] = primary_mac.get("encoding", "HEX")
+                    if primary_mac.get("encoding", "HEX") == "HEX":
+                        results["Lengths"]["MAC Address"] = 6
+                        try:
+                            p_i = int(primary_mac["offset"], 16)
+                            results["EndOffsets"]["MAC Address"] = f"0x{p_i + 6:X}"
+                        except Exception:
+                            pass
+
+                for me in mac_entries:
+                    try:
+                        me_i = int(str(me["offset"]), 16) if str(me["offset"]).startswith("0x") else -1
+                    except Exception:
+                        me_i = -1
+                    if me_i not in seen_mac_offs:
+                        seen_mac_offs.add(me_i)
+                        results["AllOccurrences"]["MAC Address"].append({
+                            "value": me["mac"],
+                            "offset": me["offset"],
+                            "location": me.get("location", "GbE"),
+                            "type": me.get("type", "primary"),
+                            "encoding": me.get("encoding", "HEX")
+                        })
 
             # Universal occurrence builder: ensure AllOccurrences is filled for all core fields
             if "AllOccurrences" not in results:
@@ -1109,6 +1243,10 @@ class DMIExtractor:
                 if "AllOccurrences" in results:
                     for fk, occs in results["AllOccurrences"].items():
                         for occ in occs:
+                            if occ.get("location") == "GbE" or occ.get("region") == "GbE":
+                                occ["region"] = "GbE"
+                                occ["location"] = "GbE"
+                                continue
                             try:
                                 off_int = int(str(occ["offset"]), 16) if str(occ["offset"]).startswith("0x") else int(occ["offset"])
                                 if off_int < 0x10000:

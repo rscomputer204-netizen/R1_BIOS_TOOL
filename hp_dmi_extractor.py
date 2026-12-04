@@ -281,35 +281,309 @@ class HPDMIExtractor:
         return None
 
     @staticmethod
-    def _find_hp_mac(data: bytes) -> str | None:
+    def _find_hp_mac(data: bytes) -> tuple | None:
+        """Find first valid unicast 6-byte MAC and return (mac_str, rel_offset)."""
         i = 0
-        while i < len(data) - 6:
+        while i <= len(data) - 6:
             mac = data[i:i+6]
-            if (mac[0] not in (0x00, 0xFF) and mac != b'\xff\xff\xff\xff\xff\xff'
-                    and mac != b'\x00\x00\x00\x00\x00\x00'):
-                mac_str = ':'.join(f'{b:02x}' for b in mac)
-                if mac[0] & 0x01 == 0:
-                    return mac_str.upper()
+            if (mac not in (b'\xff'*6, b'\x00'*6)
+                    and mac[:3] not in (b'\x00\x00\x00', b'\xff\xff\xff')
+                    and mac[-3:] not in (b'\x00\x00\x00', b'\xff\xff\xff')
+                    and len(set(mac)) > 2
+                    and (mac[0] & 0x01) == 0):
+                # Reject obvious ASCII strings (e.g. "$CPD/..." or "HP...")
+                if not all(0x20 <= b <= 0x7E or b == 0x00 for b in mac):
+                    return ':'.join(f'{b:02X}' for b in mac), i
             i += 1
         return None
 
     @staticmethod
-    def _find_feature_byte(strings: list, data: bytes) -> str | None:
-        for i, s in enumerate(strings):
-            if 'BID' in s.upper() and i + 1 < len(strings):
-                candidate = strings[i+1].strip()
-                if len(candidate) >= 4:
-                    return candidate
-        bid_match = re.search(rb'BID\s{0,4}([A-Za-z0-9]{3,10})', data)
-        if bid_match:
-            return bid_match.group(1).decode('ascii', errors='ignore').strip()
+    def _find_board_ct(strings: list, sn: str | None = None, sku: str | None = None) -> str | None:
+        """Identify HP 14-char System Board CT inside HP_MUD (e.g. PGWGK018JB51O3)."""
         for s in strings:
-            if re.match(r'^[A-Za-z0-9\+\/]{10,}={0,2}$', s) and len(s) >= 12:
-                s_lower = s.lower()
-                if any(x in s_lower for x in ["flags", "config", "muddata", "blob", "options", "setup", "peihp", "hpbios", "module"]):
-                    continue
-                return s
+            s_c = s.strip()
+            if s_c in (sn, sku):
+                continue
+            # System Board CT is strictly 12-16 uppercase alphanumeric chars, contains digits and letters, no dots/spaces/#/_
+            if re.match(r'^[A-Z0-9]{12,16}$', s_c) and any(c.isdigit() for c in s_c) and any(c.isalpha() for c in s_c):
+                if s_c.upper() not in ("HEWLETTPACKARD", "COMMONBUILTIN", "FACTORYCONFIG"):
+                    return s_c
         return None
+
+    @staticmethod
+    def _find_efi_vars(content: bytes, var_name: str, expected_guid: bytes = None) -> list:
+        """
+        Find EFI NVRAM variable records by exact UTF-16LE name.
+        Supports 60-byte EDK2 Auth header (StartId AA 55 at name_off - 60)
+        and 48-byte standard EDK2 header.
+        Returns sorted list of dicts (active state==0x3F with real payload first).
+        """
+        sig = (var_name + "\x00").encode("utf-16le")
+        found = []
+        pos = 0
+        while True:
+            idx = content.find(sig, pos)
+            if idx == -1:
+                break
+            pos = idx + len(sig)
+            if idx < 48:
+                continue
+
+            name_sz = int.from_bytes(content[idx-24:idx-20], "little")
+            data_sz = int.from_bytes(content[idx-20:idx-16], "little")
+            guid_b = content[idx-16:idx]
+            if name_sz != len(sig) or not (1 <= data_sz <= 4096):
+                continue
+            if expected_guid and guid_b != expected_guid:
+                continue
+
+            val_start = idx + name_sz
+            if val_start + data_sz > len(content):
+                continue
+
+            # Detect EDK2 / Insyde variable header start (60B Auth, 48B, 44B, or 32B standard EFI_VARIABLE_HEADER)
+            hdr_start = None
+            state = 0xFF
+            if idx >= 60 and content[idx-60:idx-58] == b"\xAA\x55":
+                hdr_start = idx - 60
+                state = content[hdr_start + 2]
+            elif idx >= 48 and content[idx-48:idx-46] == b"\xAA\x55":
+                hdr_start = idx - 48
+                state = content[hdr_start + 2]
+            elif idx >= 44 and content[idx-44:idx-42] == b"\xAA\x55":
+                hdr_start = idx - 44
+                state = content[hdr_start + 2]
+            elif idx >= 32 and content[idx-32:idx-30] == b"\xAA\x55":
+                hdr_start = idx - 32
+                state = content[hdr_start + 2]
+
+            payload = content[val_start : val_start + data_sz]
+            is_active = (state == 0x3F)
+            has_data = any(b not in (0x00, 0xFF) for b in payload)
+            found.append({
+                "name": var_name,
+                "name_offset": idx,
+                "guid_offset": idx - 16,
+                "hdr_offset": hdr_start if hdr_start is not None else (idx - 60),
+                "total_len": (val_start + data_sz) - (hdr_start if hdr_start is not None else (idx - 60)),
+                "val_offset": val_start,
+                "data_size": data_sz,
+                "state": state,
+                "is_active": is_active,
+                "has_data": has_data,
+                "payload": payload,
+            })
+
+        found.sort(key=lambda x: (1 if x["is_active"] else 0, 1 if x["has_data"] else 0), reverse=True)
+        return found
+
+    @staticmethod
+    def _assemble_feature_byte_segments(segments: list) -> str | None:
+        """
+        Combine HP Feature Byte segments cleanly across all HP formats:
+        - Single segment ending with .XX -> return as-is.
+        - Multi-segment where each segment ends with .XX -> join with space ('Part1.NB Part2.tY').
+        - Multi-segment split at a fixed buffer boundary (first has no .XX, remainder ends with .XX, even short e.g. 'k8.Eg' or '.Eg') -> join directly.
+        """
+        valid = []
+        for idx_s, s in enumerate(segments):
+            s_c = s.strip().rstrip(";")
+            is_short_suffix = bool(valid) and re.match(r'^[A-Za-z0-9]{0,5}\.[A-Za-z0-9]{2}$', s_c)
+            is_segment = len(s_c) >= 6 and re.match(r'^[A-Za-z0-9]+(?:\.[A-Za-z0-9]{2})?$', s_c)
+            if not (is_segment or is_short_suffix):
+                continue
+            if any(x in s_c.lower() for x in ["factoryconfig", "buildid", "mud", "options", "setup", "default", "bornondate", "systemids", "manufacturing"]):
+                continue
+            # Filter out BuildID / Serial / Model / Board CT noise before first FeatureByte chunk
+            if not valid and len(s_c) < 12 and not re.search(r'\.[A-Za-z0-9]{2}$', s_c):
+                continue
+            valid.append(s_c)
+
+        if not valid:
+            return None
+
+        if len(valid) == 1:
+            return valid[0] if (len(valid[0]) >= 12 and re.search(r'\.[A-Za-z0-9]{2}$', valid[0])) else None
+
+        # Combine consecutive segments belonging to the Feature Byte
+        assembled = valid[0]
+        for nxt in valid[1:]:
+            if re.search(r'\.[A-Za-z0-9]{2}$', assembled):
+                # Previous block already completed its .XX checksum -> separate with space
+                if re.search(r'\.[A-Za-z0-9]{2}$', nxt):
+                    assembled += " " + nxt
+            else:
+                # Split across fixed buffer (e.g. 40 chars + remainder ending in .XX)
+                assembled += nxt
+
+        return assembled if (len(assembled) >= 12 and re.search(r'\.[A-Za-z0-9]{2}$', assembled)) else None
+
+    @staticmethod
+    def _extract_feature_byte(content: bytes) -> dict:
+        """
+        Extract authentic HP Feature Byte across ALL HP models & firmware types:
+          1. EDK2 / Insyde 'FactoryConfig' EFI variable (HP_MUD GUID or any GUID, 32/44/48/60B header)
+          2. AMI NVAR 'FactoryConfig' / 'FeatureByte' variable
+          3. AMI / Insyde 'FBYTE#...' OEM string (ASCII & UTF-16LE, single or multi-part)
+          4. HP 'SystemIds' UTF-16LE block (desktops / workstations)
+          5. Generic NVRAM UTF-16LE Feature Byte fallback (long code + '.XX' suffix inside NVRAM)
+        """
+        # 1. Primary: EDK2 / Insyde FactoryConfig EFI variable
+        fc_vars = HPDMIExtractor._find_efi_vars(content, "FactoryConfig", HPDMIExtractor.HP_GUIDS["HP_MUD"])
+        if not fc_vars:
+            fc_vars = HPDMIExtractor._find_efi_vars(content, "FactoryConfig")
+
+        for fv in fc_vars:
+            if not fv["has_data"]:
+                continue
+            u16_segs = HPDMIExtractor._decode_utf16le_strings(fv["payload"], min_len=3)
+            fb_str = HPDMIExtractor._assemble_feature_byte_segments(u16_segs)
+            if not fb_str:
+                asc_segs = HPDMIExtractor._decode_ascii_strings(fv["payload"], min_len=3)
+                fb_str = HPDMIExtractor._assemble_feature_byte_segments(asc_segs)
+                enc_used = "ASCII"
+                segs_used = asc_segs
+            else:
+                enc_used = "UTF-16LE"
+                segs_used = u16_segs
+
+            if fb_str:
+                first_seg = segs_used[0].strip() if segs_used else fb_str
+                last_seg = segs_used[-1].strip() if segs_used else first_seg
+                codec = "utf-16le" if enc_used == "UTF-16LE" else "ascii"
+                last_b = last_seg.encode(codec)
+                last_rel = fv["payload"].find(last_b)
+                span_end = (fv["val_offset"] + last_rel + len(last_b)) if last_rel != -1 else (fv["val_offset"] + len(first_seg.encode(codec)))
+                return {
+                    "value": fb_str,
+                    "offset": fv["val_offset"],
+                    "end_offset": span_end,
+                    "length": span_end - fv["val_offset"],
+                    "encoding": enc_used,
+                    "source": "FactoryConfig_Var",
+                    "raw_block": {
+                        "name": "HP_FACTORY_CONFIG",
+                        "start_offset": f"0x{fv['hdr_offset']:X}",
+                        "guid_offset": f"0x{fv['guid_offset']:X}",
+                        "length": fv["total_len"],
+                        "hex": content[fv["hdr_offset"] : fv["hdr_offset"] + fv["total_len"]].hex(),
+                        "guid": "HP_MUD",
+                    },
+                }
+
+        # 2. AMI NVAR 'FactoryConfig' (ASCII header inside AMI Aptio NVAR store)
+        pos = 0
+        while True:
+            n_idx = content.find(b"FactoryConfig\x00", pos)
+            if n_idx == -1:
+                break
+            pos = n_idx + 14
+            nvar_idx = content.rfind(b"NVAR", max(0, n_idx - 24), n_idx)
+            if nvar_idx != -1:
+                rec_sz = int.from_bytes(content[nvar_idx+4:nvar_idx+6], "little")
+                flags = content[nvar_idx+9]
+                if (flags & 0x80) and 24 <= rec_sz <= 1024 and nvar_idx + rec_sz <= len(content):
+                    v_off = n_idx + 14
+                    payload = content[v_off : nvar_idx + rec_sz]
+                    u16_segs = HPDMIExtractor._decode_utf16le_strings(payload, min_len=3)
+                    fb_str = HPDMIExtractor._assemble_feature_byte_segments(u16_segs)
+                    enc_used = "UTF-16LE"
+                    if not fb_str:
+                        asc_segs = HPDMIExtractor._decode_ascii_strings(payload, min_len=3)
+                        fb_str = HPDMIExtractor._assemble_feature_byte_segments(asc_segs)
+                        enc_used = "ASCII"
+                    if fb_str:
+                        return {
+                            "value": fb_str,
+                            "offset": v_off,
+                            "end_offset": nvar_idx + rec_sz,
+                            "length": (nvar_idx + rec_sz) - v_off,
+                            "encoding": enc_used,
+                            "source": "FactoryConfig_NVAR",
+                        }
+
+        # 3. AMI NVAR / Insyde / SMBIOS Type 11 'FBYTE#...' (ASCII single or multi-part)
+        for fb_m in re.finditer(rb'FBYTE#([A-Za-z0-9]{8,100}\.[A-Za-z0-9]{2}(?:\s+[A-Za-z0-9]{4,100}\.[A-Za-z0-9]{2})*)', content):
+            fb_str = " ".join(fb_m.group(1).decode("ascii", errors="ignore").split())
+            if len(fb_str) >= 12:
+                return {
+                    "value": fb_str,
+                    "offset": fb_m.start(1),
+                    "end_offset": fb_m.end(1),
+                    "length": fb_m.end(1) - fb_m.start(1),
+                    "encoding": "ASCII",
+                    "source": "FBYTE_NVAR",
+                }
+
+        # UTF-16LE FBYTE# variant
+        u16_fbyte = "FBYTE#".encode("utf-16le")
+        pos = 0
+        while True:
+            fi = content.find(u16_fbyte, pos)
+            if fi == -1:
+                break
+            pos = fi + len(u16_fbyte)
+            chunk = content[pos : min(len(content), pos + 256)]
+            u16_segs = HPDMIExtractor._decode_utf16le_strings(chunk, min_len=3)
+            if u16_segs:
+                raw_fb = u16_segs[0].rstrip(";").strip()
+                if len(raw_fb) >= 12 and re.search(r'\.[A-Za-z0-9]{2}$', raw_fb):
+                    raw_b = raw_fb.encode("utf-16le")
+                    return {
+                        "value": raw_fb,
+                        "offset": pos,
+                        "end_offset": pos + len(raw_b),
+                        "length": len(raw_b),
+                        "encoding": "UTF-16LE",
+                        "source": "FBYTE_UTF16",
+                    }
+
+        # 4. SystemIds UTF-16LE block (HP AMI desktops / workstations)
+        sys_idx = content.find("SystemIds\x00".encode("utf-16le"))
+        if sys_idx != -1:
+            chunk = content[sys_idx : min(len(content), sys_idx + 1280)]
+            u16_segs = HPDMIExtractor._decode_utf16le_strings(chunk, min_len=3)
+            fb_str = HPDMIExtractor._assemble_feature_byte_segments(u16_segs)
+            if fb_str:
+                # Find offset of first matching feature segment
+                fb_start_seg = next((s for s in u16_segs if s.strip() in fb_str and len(s.strip()) >= 8), u16_segs[0])
+                first_b = fb_start_seg.encode("utf-16le")
+                rel = chunk.find(first_b)
+                off = sys_idx + rel if rel != -1 else sys_idx
+                return {
+                    "value": fb_str,
+                    "offset": off,
+                    "end_offset": off + len(first_b),
+                    "length": len(first_b),
+                    "encoding": "UTF-16LE",
+                    "source": "SystemIds_Var",
+                }
+
+        # 5. Deep NVRAM Fallback: Strict HP Feature Byte shape (even code pairs >= 16 chars + .XX) in UTF-16LE
+        # Look only in NVRAM-like blocks near HP_MUD or BuildId to prevent code false positives
+        for anchor_b in (HPDMIExtractor.HP_GUIDS["HP_MUD"], b"BuildId", b"B\x00u\x00i\x00l\x00d\x00I\x00d\x00"):
+            a_pos = 0
+            while True:
+                ai = content.find(anchor_b, a_pos)
+                if ai == -1:
+                    break
+                a_pos = ai + len(anchor_b)
+                win_start = max(0, ai - 512)
+                win = content[win_start : min(len(content), ai + 2048)]
+                for m in re.finditer(rb'(?:[A-Za-z0-9]\x00){16,85}\.\x00[A-Za-z0-9]\x00[A-Za-z0-9]\x00', win):
+                    cand = m.group(0).decode("utf-16le", errors="ignore")
+                    if not any(w in cand.lower() for w in ("http", "setup", "driver", "intel", "system", "version", "efi", "inf", "dll", "exe", "com", "org", "bios")):
+                        abs_off = win_start + m.start()
+                        return {
+                            "value": cand,
+                            "offset": abs_off,
+                            "end_offset": abs_off + len(m.group(0)),
+                            "length": len(m.group(0)),
+                            "encoding": "UTF-16LE",
+                            "source": "HP_NVRAM_Fallback",
+                        }
+
+        return {}
 
     @staticmethod
     def _extract_from_mud_block(data: bytes) -> dict:
@@ -328,8 +602,8 @@ class HPDMIExtractor:
                 result["Alt Models"] = alt_list
         sku = HPDMIExtractor._find_hp_sku(all_strings)
         if sku: result["Product Number"] = sku
-        fb = HPDMIExtractor._find_feature_byte(all_strings, data)
-        if fb: result["Feature Byte"] = fb
+        ct = HPDMIExtractor._find_board_ct(all_strings, sn=sn, sku=sku)
+        if ct: result["System Board CT"] = ct
         return result
 
     @staticmethod
@@ -358,45 +632,72 @@ class HPDMIExtractor:
         return result
 
     @staticmethod
-    def _extract_mac_block(data: bytes) -> dict:
+    def _extract_mac_block(data: bytes, base_offset: int = 0) -> dict:
+        """Extract 6-byte MAC and exact absolute offset from an HP_MAC block."""
         result = {}
         ff_end = 0
         for i in range(len(data) - 1):
             if data[i] == 0xFF and data[i+1] == 0xFF:
                 ff_end = i + 2
         search_data = data[ff_end:ff_end + 64]
-        mac = HPDMIExtractor._find_hp_mac(search_data)
-        if mac: result["MAC Address"] = mac
-        if not mac:
-            mac = HPDMIExtractor._find_hp_mac(data)
-            if mac: result["MAC Address"] = mac
+        found = HPDMIExtractor._find_hp_mac(search_data)
+        if found:
+            mac_str, rel_i = found
+            result["MAC Address"] = mac_str
+            result["_mac_abs_offset"] = base_offset + ff_end + rel_i
+        else:
+            found2 = HPDMIExtractor._find_hp_mac(data)
+            if found2:
+                mac_str, rel_i = found2
+                result["MAC Address"] = mac_str
+                result["_mac_abs_offset"] = base_offset + rel_i
         return result
 
     @staticmethod
     def _extract_build_id(content: bytes) -> dict:
+        """Extract Build ID from active UTF-16LE 'BuildId' EFI var or ASCII 'BUILDID#'."""
         result = {}
-        for name in [b'BuildId', b'GfxFactoryConfigFlags', b'Build ID']:
-            pos = content.find(name)
-            if pos != -1:
-                chunk = content[pos:pos + 256]
-                utf16_strings = HPDMIExtractor._decode_utf16le_strings(chunk, min_len=4)
-                ascii_strings = HPDMIExtractor._decode_ascii_strings(chunk, min_len=4)
-                for s in utf16_strings + ascii_strings:
-                    cleaned = s.replace('.', '').replace(' ', '').upper()
-                    if len(cleaned) >= 8 and re.match(r'^[A-Z0-9#]+$', cleaned):
-                        result["Build ID"] = s
-                        for enc in ['utf-16-le', 'ascii']:
-                            try:
-                                b = s.encode(enc)
-                                r = chunk.find(b)
-                                if r != -1:
-                                    result["Build ID Offset"] = f"0x{pos + r:X}"
-                                    result["Build ID EndOffset"] = f"0x{pos + r + len(b):X}"
-                                    result["Build ID Length"] = len(b)
-                                    result["Build ID Encoding"] = "UTF-16LE" if enc == 'utf-16-le' else "ASCII"
-                                    break
-                            except: pass
-                        return result
+
+        # 1. Active EDK2 BuildId EFI variable (UTF-16LE)
+        bid_vars = HPDMIExtractor._find_efi_vars(content, "BuildId", HPDMIExtractor.HP_GUIDS["HP_MUD"])
+        if not bid_vars:
+            bid_vars = HPDMIExtractor._find_efi_vars(content, "BuildId")
+        for bv in bid_vars:
+            if not bv["has_data"]:
+                continue
+            u16 = HPDMIExtractor._decode_utf16le_strings(bv["payload"], min_len=6)
+            for s in u16:
+                cleaned = s.replace('#', '').replace('.', '').strip()
+                if len(cleaned) >= 8 and re.match(r'^[A-Za-z0-9#\.]+$', s):
+                    raw_b = s.encode("utf-16le")
+                    rel = bv["payload"].find(raw_b)
+                    off = bv["val_offset"] + (rel if rel != -1 else 0)
+                    result["Build ID"] = s
+                    result["Build ID Offset"] = f"0x{off:X}"
+                    result["Build ID EndOffset"] = f"0x{off + len(raw_b):X}"
+                    result["Build ID Length"] = len(raw_b)
+                    result["Build ID Encoding"] = "UTF-16LE"
+                    result["_raw_block"] = {
+                        "name": "HP_BUILD_ID",
+                        "start_offset": f"0x{bv['hdr_offset']:X}",
+                        "guid_offset": f"0x{bv['guid_offset']:X}",
+                        "length": bv["total_len"],
+                        "hex": content[bv["hdr_offset"] : bv["hdr_offset"] + bv["total_len"]].hex(),
+                        "guid": "HP_MUD",
+                    }
+                    return result
+
+        # 2. ASCII AMI NVAR: BUILDID#17WWF2ET601#SACJ#DACJ
+        m_asc = re.search(rb'BUILDID#([A-Za-z0-9#]{8,40})', content)
+        if m_asc:
+            val = m_asc.group(1).decode("ascii", errors="ignore").strip()
+            result["Build ID"] = val
+            result["Build ID Offset"] = f"0x{m_asc.start(1):X}"
+            result["Build ID EndOffset"] = f"0x{m_asc.end(1):X}"
+            result["Build ID Length"] = len(val)
+            result["Build ID Encoding"] = "ASCII"
+            return result
+
         return result
 
     @classmethod
@@ -444,12 +745,13 @@ class HPDMIExtractor:
 
                 # Capture active raw EFI variable block for full-structure migration
                 if ("Serial Number" in extracted or "System Model" in extracted) and "HP_MUD" not in results["RawBlocks"]:
-                    hdr_start = off - 32
-                    if hdr_start >= 0 and hdr_start + 32 <= len(content):
-                        name_sz = int.from_bytes(content[hdr_start+24:hdr_start+28], 'little')
-                        data_sz = int.from_bytes(content[hdr_start+28:hdr_start+32], 'little')
+                    hdr_start = off - 44 if (off >= 44 and content[off-44:off-42] == b"\xAA\x55") else (off - 32)
+                    if hdr_start >= 0 and off >= 8:
+                        name_sz = int.from_bytes(content[off-8:off-4], 'little')
+                        data_sz = int.from_bytes(content[off-4:off], 'little')
+                        hdr_len = (off - hdr_start)
                         if 4 <= name_sz <= 64 and 10 <= data_sz <= 4096:
-                            total_len = 32 + 16 + name_sz + data_sz
+                            total_len = hdr_len + 16 + name_sz + data_sz
                             if hdr_start + total_len <= len(content):
                                 raw_bytes = content[hdr_start : hdr_start + total_len]
                                 results["RawBlocks"]["HP_MUD"] = {
@@ -525,6 +827,7 @@ class HPDMIExtractor:
                 if not val or key in results["Details"]: continue
                 loc = cls._locate_field_in_block(block, b_start, val)
                 if loc:
+                    s, e, l, enc = loc
                     results["Details"][key] = val
                     results["Offsets"][key] = f"0x{s:X}"
                     results["EndOffsets"][key] = f"0x{e:X}"
@@ -551,19 +854,90 @@ class HPDMIExtractor:
                         results["Encodings"][key] = enc
                         results["Source"][key] = "HP_MODEL"
 
+        # ── Authentic HP Feature Byte (FactoryConfig / FBYTE# / SystemIds) ───
+        fb_info = cls._extract_feature_byte(content)
+        if fb_info and "Feature Byte" not in results["Details"]:
+            results["Details"]["Feature Byte"] = fb_info["value"]
+            results["Offsets"]["Feature Byte"] = f"0x{fb_info['offset']:X}"
+            results["EndOffsets"]["Feature Byte"] = f"0x{fb_info['end_offset']:X}"
+            results["Lengths"]["Feature Byte"] = fb_info["length"]
+            results["Encodings"]["Feature Byte"] = fb_info["encoding"]
+            results["Source"]["Feature Byte"] = fb_info["source"]
+            if "raw_block" in fb_info:
+                rb = fb_info["raw_block"]
+                results["RawBlocks"][rb["name"]] = rb
+
+        # ── AMI NVAR DmiVar fallback (HP Desktops e.g. 280 G3) ───────────────
+        ami_dmi_map = [
+            (b"DmiVar0100010500\x00", "System Model"),
+            (b"DmiVar0100010700\x00", "Serial Number"),
+            (b"DmiVar0100011900\x00", "Product Number"),
+            (b"DmiVar0200020500\x00", "Board ID"),
+            (b"DmiVar0200020700\x00", "System Board CT"),
+        ]
+        for d_sig, d_key in ami_dmi_map:
+            if d_key in results["Details"]:
+                continue
+            d_idx = content.find(d_sig)
+            if d_idx != -1:
+                v_start = d_idx + len(d_sig)
+                v_end = content.find(b"\x00", v_start, min(len(content), v_start + 96))
+                if v_end != -1 and v_end > v_start:
+                    d_val = content[v_start:v_end].decode("ascii", errors="ignore").strip()
+                    if d_val and len(d_val) >= 3:
+                        results["Details"][d_key] = d_val
+                        results["Offsets"][d_key] = f"0x{v_start:X}"
+                        results["EndOffsets"][d_key] = f"0x{v_end:X}"
+                        results["Lengths"][d_key] = v_end - v_start
+                        results["Encodings"][d_key] = "ASCII"
+                        results["Source"][d_key] = "AMI_DmiVar"
+
+        # ── HP Embedded LAN MAC (HpHBMAEmbeddedLanConfig EFI Variable) ───────
+        elan_vars = cls._find_efi_vars(content, "HpHBMAEmbeddedLanConfig")
+        for ev in elan_vars:
+            if ev["data_size"] >= 7:
+                # Byte 0 is flag (0x00), bytes 1..6 are the 6-byte hardware MAC
+                mac_bytes = ev["payload"][1:7]
+                if (mac_bytes not in (b"\x00"*6, b"\xFF"*6)
+                        and (mac_bytes[0] & 0x01) == 0
+                        and len(set(mac_bytes)) > 2):
+                    mac_str = ":".join(f"{b:02X}" for b in mac_bytes)
+                    mac_off = ev["val_offset"] + 1
+                    results["Details"]["MAC Address"] = mac_str
+                    results["Offsets"]["MAC Address"] = f"0x{mac_off:X}"
+                    results["EndOffsets"]["MAC Address"] = f"0x{mac_off + 6:X}"
+                    results["Lengths"]["MAC Address"] = 6
+                    results["Encodings"]["MAC Address"] = "HEX"
+                    results["Source"]["MAC Address"] = "HpHBMAEmbeddedLanConfig"
+                    results["RawBlocks"]["HP_EMB_LAN"] = {
+                        "start_offset": f"0x{ev['hdr_offset']:X}",
+                        "guid_offset": f"0x{ev['guid_offset']:X}",
+                        "length": ev["total_len"],
+                        "hex": content[ev["hdr_offset"] : ev["hdr_offset"] + ev["total_len"]].hex(),
+                        "guid": "HP_TAGS",
+                    }
+                    break
+
         mac_guid = cls.HP_GUIDS["HP_MAC"]
         mac_blocks = cls._find_guid_blocks(content, mac_guid, window=128)
         for (off, block) in mac_blocks:
             b_start = max(0, off - 64)
-            extracted = cls._extract_mac_block(block)
-            for key, val in extracted.items():
-                if not val or key in results["Details"]: continue
-                results["Details"][key] = val
-                results["Offsets"][key] = f"0x{off:X}"
-                results["Source"][key] = "HP_MAC_ADDRESS"
+            extracted = cls._extract_mac_block(block, base_offset=b_start)
+            val = extracted.get("MAC Address")
+            abs_mac_off = extracted.get("_mac_abs_offset")
+            if val and abs_mac_off is not None and "MAC Address" not in results["Details"]:
+                results["Details"]["MAC Address"] = val
+                results["Offsets"]["MAC Address"] = f"0x{abs_mac_off:X}"
+                results["EndOffsets"]["MAC Address"] = f"0x{abs_mac_off + 6:X}"
+                results["Lengths"]["MAC Address"] = 6
+                results["Encodings"]["MAC Address"] = "HEX"
+                results["Source"]["MAC Address"] = "HP_MAC_ADDRESS"
 
         build = cls._extract_build_id(content)
         for key, val in build.items():
+            if key == "_raw_block":
+                results["RawBlocks"][val["name"]] = val
+                continue
             if "Offset" not in key and "Length" not in key and "Encoding" not in key and key not in results["Details"]:
                 results["Details"][key] = val
                 if f"{key} Offset" in build: results["Offsets"][key] = build[f"{key} Offset"]
@@ -638,6 +1012,34 @@ class HPDMIExtractor:
                 results["Details"]["Serial Number"],
                 results["Offsets"].get("Serial Number", ""),
                 "Serial"
+            )
+
+        if "Feature Byte" in results["Details"]:
+            fb_val = results["Details"]["Feature Byte"]
+            # For multi-part space-separated Feature Bytes, search each part as well
+            for fb_part in fb_val.split():
+                if len(fb_part) >= 6:
+                    _record_all_instances(
+                        "Feature Byte",
+                        fb_part,
+                        results["Offsets"].get("Feature Byte", ""),
+                        "Feature Byte"
+                    )
+
+        if "System Board CT" in results["Details"]:
+            _record_all_instances(
+                "System Board CT",
+                results["Details"]["System Board CT"],
+                results["Offsets"].get("System Board CT", ""),
+                "System Board CT"
+            )
+
+        if "Build ID" in results["Details"]:
+            _record_all_instances(
+                "Build ID",
+                results["Details"]["Build ID"],
+                results["Offsets"].get("Build ID", ""),
+                "Build ID"
             )
 
         # ── 8. Summary log ─────────────────────────────────────────────────────

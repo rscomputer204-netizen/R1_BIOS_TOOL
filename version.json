@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.82",
+    "version": "R1.1.0.83",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated merge_dialog.py (def MergeDialog()).",
-    "date": "2026-11-30 12:22:08"
+    "changelog": "\u2022 dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated dmi_injector.py (def DMIInjector()).\n\u2022 hp_dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.",
+    "date": "2026-12-04 06:49:08"
 }

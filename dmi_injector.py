@@ -14,6 +14,7 @@ Features:
 """
 
 import re
+import struct
 
 # SMBIOS field name -> (table_type, byte_offset_of_string_index_in_struct)
 FIELD_TO_SMBIOS = {
@@ -52,13 +53,132 @@ PLACEHOLDER_STRINGS = {
 class DMIInjector:
 
     @staticmethod
+    def _normalize_mac(val_str: str):
+        """
+        Parse MAC address string (e.g. '84:2A:FD:87:9B:4B', '842AFD879B4B', '84-2A-...')
+        Returns (mac_6b, mac_12asc, mac_17colon, mac_formatted) or None.
+        """
+        if not val_str:
+            return None
+        clean_hex = re.sub(r'[^0-9a-fA-F]', '', str(val_str)).upper()
+        if len(clean_hex) != 12:
+            return None
+        try:
+            mac_6b = bytes.fromhex(clean_hex)
+        except Exception:
+            return None
+        if mac_6b in (b"\x00" * 6, b"\xFF" * 6) or (mac_6b[0] & 0x01) != 0:
+            return None
+        mac_12asc = clean_hex.encode("ascii")
+        mac_formatted = ":".join(clean_hex[i:i+2] for i in range(0, 12, 2))
+        mac_17colon = mac_formatted.encode("ascii")
+        return mac_6b, mac_12asc, mac_17colon, mac_formatted
+
+    @staticmethod
+    def _find_gbe_region(data: bytearray, regions_map: dict = None):
+        """Locate Intel GbE region (offset, size) from regions_map or Flash Descriptor."""
+        if regions_map:
+            for r_k, r_v in regions_map.items():
+                if str(r_k).lower() in ("gbe", "gbe_region"):
+                    off = r_v.get("offset")
+                    sz = r_v.get("size", 0x2000)
+                    if off is not None and off + 0x1000 <= len(data):
+                        return off, sz
+
+        fd_idx = data.find(b"\x5A\xA5\xF0\x0F")
+        if fd_idx != -1 and fd_idx >= 0x10:
+            try:
+                desc_base = fd_idx - 0x10
+                flmap0 = struct.unpack_from("<I", data, desc_base + 0x14)[0]
+                frba = desc_base + (((flmap0 >> 16) & 0xFF) << 4)
+                if frba + 16 <= len(data):
+                    reg_val = struct.unpack_from("<I", data, frba + 12)[0]
+                    base_raw = reg_val & 0x7FFF
+                    limit_raw = (reg_val >> 16) & 0x7FFF
+                    if limit_raw >= base_raw and limit_raw > 0:
+                        gbe_off = base_raw << 12
+                        gbe_sz = ((limit_raw + 1) << 12) - gbe_off
+                        if gbe_off + 0x1000 <= len(data):
+                            return gbe_off, gbe_sz
+            except Exception:
+                pass
+        return None, 0
+
+    @staticmethod
+    def _is_gbe_checksum_valid(data: bytearray, bank_off: int) -> bool:
+        """Check if 4KB Intel GbE NVM bank checksum (sum of words 0x00..0x3F & 0xFFFF == 0xBABA)."""
+        if bank_off < 0 or bank_off + 0x80 > len(data):
+            return False
+        words = struct.unpack_from("<64H", data, bank_off)
+        return (sum(words) & 0xFFFF) == 0xBABA
+
+    @staticmethod
+    def _fix_gbe_checksum(data: bytearray, bank_off: int) -> bool:
+        """Recalculate Intel GbE 4KB NVM checksum word 0x3F so sum(words[0..63]) & 0xFFFF == 0xBABA."""
+        if bank_off < 0 or bank_off + 0x80 > len(data):
+            return False
+        words = struct.unpack_from("<63H", data, bank_off)
+        new_word_3f = (0xBABA - (sum(words) & 0xFFFF)) & 0xFFFF
+        struct.pack_into("<H", data, bank_off + 0x7E, new_word_3f)
+        return DMIInjector._is_gbe_checksum_valid(data, bank_off)
+
+    @staticmethod
+    def _find_active_efi_vars(data: bytearray, var_name: str):
+        """Find active/matching EDK2 EFI variable slots in target binary by UTF-16LE name."""
+        sig = (var_name + "\x00").encode("utf-16le")
+        hits = []
+        pos = 0
+        while True:
+            idx = data.find(sig, pos)
+            if idx == -1:
+                break
+            pos = idx + len(sig)
+            if idx < 48:
+                continue
+            name_sz = int.from_bytes(data[idx-24:idx-20], "little")
+            data_sz = int.from_bytes(data[idx-20:idx-16], "little")
+            if name_sz != len(sig) or not (1 <= data_sz <= 4096):
+                continue
+            val_off = idx + name_sz
+            if val_off + data_sz > len(data):
+                continue
+            hdr_off = None
+            state = 0xFF
+            if idx >= 60 and data[idx-60:idx-58] == b"\xAA\x55":
+                hdr_off = idx - 60
+                state = data[hdr_off + 2]
+            elif idx >= 48 and data[idx-48:idx-46] == b"\xAA\x55":
+                hdr_off = idx - 48
+                state = data[hdr_off + 2]
+            elif idx >= 44 and data[idx-44:idx-42] == b"\xAA\x55":
+                hdr_off = idx - 44
+                state = data[hdr_off + 2]
+            if hdr_off is not None and state in (0x3F, 0x7F, 0xFE):
+                hits.append({
+                    "hdr_off": hdr_off,
+                    "name_off": idx,
+                    "val_off": val_off,
+                    "data_size": data_sz,
+                    "state": state,
+                })
+        hits.sort(key=lambda h: 1 if h["state"] == 0x3F else 0, reverse=True)
+        return hits
+
+    @staticmethod
     def _is_slot_blank_or_dummy(data: bytearray, off: int, length: int = 16) -> bool:
         """
         Checks if a target byte region is unprogrammed (all 0xFF),
-        zero-filled (all 0x00), or contains a generic OEM placeholder string.
+        zero-filled (all 0x00), or contains a generic OEM placeholder string
+        or Intel default dummy MAC (88:88:88:88:87:88).
         """
         if off < 0 or off >= len(data):
             return False
+
+        # Intel default unprogrammed GbE MAC
+        if off + 6 <= len(data) and bytes(data[off:off+6]) in (b"\x88\x88\x88\x88\x87\x88", b"\x00"*6, b"\xFF"*6):
+            if length <= 8:
+                return True
+
         chk_len = max(length, 16)
         chunk = data[off : min(len(data), off + chk_len)]
         if not chunk:
@@ -150,26 +270,8 @@ class DMIInjector:
             # Check if target slot is blank / placeholder
             slot_len = max(v_len, (end_off - target_off) if end_off and end_off > target_off else 16)
             if DMIInjector._is_slot_blank_or_dummy(data, target_off, slot_len):
-                # Slot is blank, but verify if value exists elsewhere globally
-                p_asc = data.find(ascii_b) if len(ascii_b) >= 4 else -1
-                if p_asc != -1:
-                    return ("ALREADY_PRESENT_GLOBAL", f"Value already exists at 0x{p_asc:X}", p_asc)
-                p_utf = data.find(utf16_b) if len(utf16_b) >= 8 else -1
-                if p_utf != -1:
-                    return ("ALREADY_PRESENT_GLOBAL", f"Value already exists at 0x{p_utf:X}", p_utf)
-                if hex_b and len(hex_b) >= 6:
-                    p_hex = data.find(hex_b)
-                    if p_hex != -1:
-                        return ("ALREADY_PRESENT_GLOBAL", f"Value already exists at 0x{p_hex:X}", p_hex)
                 return ("TARGET_BLANK", f"Target slot at 0x{target_off:X} is blank/erased", target_off)
             else:
-                # Target slot has different data
-                p_asc = data.find(ascii_b) if len(ascii_b) >= 4 else -1
-                if p_asc != -1:
-                    return ("ALREADY_PRESENT_GLOBAL", f"Value already exists at 0x{p_asc:X}", p_asc)
-                p_utf = data.find(utf16_b) if len(utf16_b) >= 8 else -1
-                if p_utf != -1:
-                    return ("ALREADY_PRESENT_GLOBAL", f"Value already exists at 0x{p_utf:X}", p_utf)
                 return ("TARGET_DIFFERENT", f"Target has different data at 0x{target_off:X}", target_off)
 
         # 2. If target_off is None, check globally
@@ -211,6 +313,12 @@ class DMIInjector:
         written_offsets = set()
 
         # ─── STRATEGY 0: RAW EFI VARIABLE BLOCKS (e.g. HP_MUD, DELL_DVAR, LENOVO_VPD) ───
+        hp_raw_var_map = {
+            "HP_MUD": "HP_MUD",
+            "HP_FACTORY_CONFIG": "FactoryConfig",
+            "HP_BUILD_ID": "BuildId",
+            "HP_EMB_LAN": "HpHBMAEmbeddedLanConfig",
+        }
         if raw_blocks:
             for b_name, b_info in raw_blocks.items():
                 hex_data = b_info.get("hex", "")
@@ -239,6 +347,49 @@ class DMIInjector:
                             target_b_off = int(off_s, 16) if str(off_s).lower().startswith("0x") else int(off_s)
                         except Exception:
                             pass
+
+                # HP Raw EFI variable auto-alignment (if NVRAM shifted between donor and target BIOS)
+                if b_name in hp_raw_var_map:
+                    hp_vname = hp_raw_var_map[b_name]
+                    target_vars = DMIInjector._find_active_efi_vars(data, hp_vname)
+                    if target_vars:
+                        # If Feature Byte / MAC Address has dedicated Strategy 1 handler, defer to Strategy 1 when variable exists
+                        if b_name == "HP_FACTORY_CONFIG" and "Feature Byte" in fields:
+                            continue
+                        if b_name == "HP_EMB_LAN" and "MAC Address" in fields:
+                            continue
+                        tv = target_vars[0]
+                        # Extract donor payload bytes from block_bytes
+                        vname_u16 = (hp_vname + "\x00").encode("utf-16le")
+                        v_idx_in_blk = block_bytes.find(vname_u16)
+                        if v_idx_in_blk != -1:
+                            donor_payload = block_bytes[v_idx_in_blk + len(vname_u16):]
+                            t_off = tv["val_off"]
+                            t_dsz = tv["data_size"]
+                            hx_t = f"<a href='hexjump:///0x{t_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{t_off:X}</a>"
+                            cur_payload = bytes(data[t_off : t_off + t_dsz])
+                            write_p = donor_payload[:t_dsz] + (b"\x00" * max(0, t_dsz - len(donor_payload)))
+                            if cur_payload == write_p:
+                                _log(f"  - <font color='#00ff41'><b>[BLOCK PRESERVED]</b></font> {b_name} ({hp_vname}) already identical @ {hx_t}")
+                                block_preserved += 1
+                                continue
+                            # Only restore whole block payload if target is wiped/blank/placeholder or BuildId needs update
+                            is_t_wiped = all(b in (0x00, 0xFF) for b in cur_payload)
+                            if is_t_wiped or b_name == "HP_BUILD_ID":
+                                data[t_off : t_off + t_dsz] = write_p
+                                _log(f"  - <font color='#ffd600'><b>[BLOCK RESTORED]</b></font> {b_name} ({hp_vname} payload) updated @ {hx_t}")
+                                block_injected += 1
+                                continue
+                            else:
+                                # Preserve target's populated HP_MUD structure unless key fields missing
+                                has_any = any(
+                                    (str(fv.get("value", "")).strip().encode("utf-16le") in cur_payload)
+                                    for _, fv in fields.items() if len(str(fv.get("value", "")).strip()) >= 6
+                                )
+                                if has_any:
+                                    _log(f"  - <font color='#00ff41'><b>[BLOCK PRESERVED]</b></font> {b_name} populated @ {hx_t}")
+                                    block_preserved += 1
+                                    continue
 
                 # Dell DVAR auto-alignment
                 if b_name == "DELL_DVAR":
@@ -303,12 +454,17 @@ class DMIInjector:
                         block_preserved += 1
                         continue
 
+                    # Safety guard for HP blocks if NVRAM layout differs and target_b_off holds an unrelated variable
+                    if b_name in hp_raw_var_map and not all(b == 0xFF for b in target_chunk):
+                        hp_sig_u16 = (hp_raw_var_map[b_name] + "\x00").encode("utf-16le")
+                        if hp_sig_u16 not in target_chunk:
+                            _log(f"  - <font color='#38bdf8'>[INFO]</font> {b_name} offset shifted in target BIOS; deferring to field-level injection.")
+                            continue
+
                     # SMART CHECK: If target block is NOT wiped and already populated
                     is_wiped = all(b in (0x00, 0xFF) for b in target_chunk)
                     null_or_ff_count = sum(1 for b in target_chunk if b in (0x00, 0xFF))
                     if not is_wiped and (null_or_ff_count / len(target_chunk)) < 0.70:
-                        # Target already has active EFI data in this block!
-                        # Check if any key field value (like Serial Number) from fields is already inside target block
                         field_found_in_target = False
                         for fn, fv in fields.items():
                             val_check = str(fv.get("value", "")).strip()
@@ -328,6 +484,8 @@ class DMIInjector:
 
         # ─── STRATEGY 1, 2, 3: INDIVIDUAL DMI FIELDS ───
         for field_name, finfo in fields.items():
+            if field_name == "Platform":
+                continue
             val = finfo.get("value")
             if not val or str(val).strip() in ("", "N/A", "None", "Unknown"):
                 continue
@@ -366,6 +524,37 @@ class DMIInjector:
                         target_end = int(es, 16) if es.lower().startswith("0x") else int(es)
                 except Exception:
                     pass
+
+            # ── DEDICATED HANDLER: MAC ADDRESS (GbE + NVRAM + Checksum) ──────────
+            if field_name == "MAC Address":
+                mac_inj, mac_pres, mac_offs = DMIInjector._inject_mac_address(
+                    data, val_str, regions_map=regions_map, target_off=target_off,
+                    explicit_enc=explicit_enc, end_off=target_end,
+                    all_occ_macs=(all_occurrences.get("MAC Address") if all_occurrences else None),
+                    log_cb=log_cb
+                )
+                injected_count += mac_inj
+                preserved_count += mac_pres
+                written_offsets.update(mac_offs)
+                if mac_inj == 0 and mac_pres == 0:
+                    _log(f"  - <font color='#ff4444'><b>[SKIPPED]</b></font> MAC Address = '{val_str}': no valid GbE or LAN MAC slot located in target binary.")
+                    skipped_count += 1
+                continue
+
+            # ── DEDICATED HANDLER: HP FEATURE BYTE (FactoryConfig / FBYTE#) ──────
+            if field_name == "Feature Byte":
+                fb_status = DMIInjector._inject_feature_byte(
+                    data, val_str, target_off=target_off, end_off=target_end,
+                    explicit_enc=explicit_enc, log_cb=log_cb
+                )
+                if fb_status == "PRESERVED":
+                    preserved_count += 1
+                    continue
+                elif fb_status == "INJECTED":
+                    injected_count += 1
+                    if target_off is not None:
+                        written_offsets.add(target_off)
+                    continue
 
             # ─── SMART DIFFERENTIAL PRE-CHECK ───
             status, detail_msg, found_off = DMIInjector.check_field_presence(
@@ -542,7 +731,259 @@ class DMIInjector:
             _log(f"  • Skipped / Unlocated:          <font color='#ff4444'><b>{skipped_count} field(s)</b></font>")
         _log("<font color='#00c8ff'><b>" + "━" * 52 + "</b></font>")
 
-        return injected_count
+        return injected_count if injected_count > 0 else block_injected
+
+    @staticmethod
+    def _inject_mac_address(data: bytearray, val_str: str, regions_map: dict = None,
+                            target_off: int = None, explicit_enc: str = None,
+                            end_off: int = None, all_occ_macs: list = None,
+                            log_cb=None):
+        """
+        Comprehensive multi-target LAN MAC Address injector:
+          1. Intel GbE Region (Bank 0 / Bank 1) WITH mandatory 16-bit 0xBABA NVM checksum update.
+          2. HP HpHBMAEmbeddedLanConfig / EmbeddedLanConfig / HP_MAC GUID EFI variables.
+          3. Dell LOM_MAC / PassthroughMAC / 12-char ASCII hex DVAR slots.
+          4. Validated profile / mirror offsets (handling 6-byte HEX vs 12-char ASCII_HEX12 vs 17-char ASCII).
+        """
+        def _log(m):
+            if log_cb:
+                log_cb(m)
+
+        norm = DMIInjector._normalize_mac(val_str)
+        if not norm:
+            return 0, 0, set()
+        mac_6b, mac_12asc, mac_17colon, mac_fmt = norm
+
+        injected = 0
+        preserved = 0
+        written_offs = set()
+
+        # ── A. Intel GbE Region (Primary hardware LAN NVM + 0xBABA checksum) ───
+        gbe_base, gbe_size = DMIInjector._find_gbe_region(data, regions_map)
+        gbe_bank_ranges = []
+        if gbe_base is not None:
+            banks = [gbe_base]
+            if gbe_size >= 0x2000 and gbe_base + 0x1080 <= len(data):
+                banks.append(gbe_base + 0x1000)
+
+            valid_banks = [b for b in banks if DMIInjector._is_gbe_checksum_valid(data, b)]
+            target_banks = valid_banks if valid_banks else [
+                b for b in banks if sum(1 for x in data[b:b+0x80] if x != 0xFF) > 16
+            ]
+
+            for b_off in target_banks:
+                gbe_bank_ranges.append((b_off, b_off + 0x1000))
+                cur_mac = bytes(data[b_off : b_off + 6])
+                csum_ok = DMIInjector._is_gbe_checksum_valid(data, b_off)
+                hx = f"<a href='hexjump:///0x{b_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{b_off:X}</a>"
+
+                if cur_mac == mac_6b and csum_ok:
+                    _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> GbE MAC = '{mac_fmt}' intact @ {hx} (Checksum 0xBABA OK)")
+                    preserved += 1
+                    written_offs.add(b_off)
+                    continue
+
+                data[b_off : b_off + 6] = mac_6b
+                fixed_ok = DMIInjector._fix_gbe_checksum(data, b_off)
+                written_offs.add(b_off)
+                if data[b_off : b_off + 6] == mac_6b and fixed_ok:
+                    _log(f"  - <font color='#ffd600'><b>[INJECTED GbE]</b></font> MAC Address = '{mac_fmt}' @ {hx} (NVM Checksum 0xBABA recalculated OK)")
+                    injected += 1
+                else:
+                    _log(f"  - <font color='#ff8c00'><b>[WARNING]</b></font> GbE MAC written @ {hx}, checksum verification={fixed_ok}")
+                    injected += 1
+
+        # ── B. HP HpHBMAEmbeddedLanConfig & EmbeddedLanConfig EFI Variables ────
+        for hp_vname in ("HpHBMAEmbeddedLanConfig", "EmbeddedLanConfig"):
+            for hv in DMIInjector._find_active_efi_vars(data, hp_vname):
+                if hv["data_size"] < 7:
+                    continue
+                mac_off = hv["val_off"] + 1  # Byte 0 is flag (0x00), bytes 1..6 are MAC
+                if mac_off in written_offs or mac_off + 6 > len(data):
+                    continue
+                cur_mac = bytes(data[mac_off : mac_off + 6])
+                hx = f"<a href='hexjump:///0x{mac_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{mac_off:X}</a>"
+                if cur_mac == mac_6b:
+                    _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> {hp_vname} MAC = '{mac_fmt}' intact @ {hx}")
+                    preserved += 1
+                    written_offs.add(mac_off)
+                else:
+                    data[mac_off : mac_off + 6] = mac_6b
+                    written_offs.add(mac_off)
+                    _log(f"  - <font color='#ffd600'><b>[INJECTED HEX]</b></font> {hp_vname} MAC = '{mac_fmt}' @ {hx} (6B)")
+                    injected += 1
+
+        # ── C. HP_MAC GUID (3F02B9F8-9810-4560-9738-2394020E6FD1) ──────────────
+        hp_mac_guid = bytes.fromhex("F8B9023F1098604597382394020E6FD1")
+        pos = 0
+        while True:
+            g_idx = data.find(hp_mac_guid, pos)
+            if g_idx == -1:
+                break
+            pos = g_idx + 16
+            if g_idx >= 44 and data[g_idx-44:g_idx-42] == b"\xAA\x55" and data[g_idx-42] == 0x3F:
+                nsz = int.from_bytes(data[g_idx-8:g_idx-4], "little")
+                dsz = int.from_bytes(data[g_idx-4:g_idx], "little")
+                v_off = g_idx + 16 + nsz
+                if 6 <= dsz <= 128 and v_off + 6 <= len(data):
+                    # Locate non-FF offset (if 7+ bytes with leading flag, check byte 0)
+                    slot_off = v_off + (1 if (dsz == 7 and data[v_off] in (0x00, 0x01)) else 0)
+                    if slot_off not in written_offs and slot_off + 6 <= len(data):
+                        hx = f"<a href='hexjump:///0x{slot_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{slot_off:X}</a>"
+                        if bytes(data[slot_off:slot_off+6]) == mac_6b:
+                            _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> HP_MAC = '{mac_fmt}' intact @ {hx}")
+                            preserved += 1
+                        else:
+                            data[slot_off:slot_off+6] = mac_6b
+                            _log(f"  - <font color='#ffd600'><b>[INJECTED HEX]</b></font> HP_MAC = '{mac_fmt}' @ {hx} (6B)")
+                            injected += 1
+                        written_offs.add(slot_off)
+
+        # ── D. Dell LOM_MAC / PassthroughMAC & explicit profile/occurrence offsets ─
+        for lom_sig in (b"LOM_MAC", b"PassthroughMAC", b"LOM MAC"):
+            l_pos = 0
+            while True:
+                l_idx = data.find(lom_sig, l_pos)
+                if l_idx == -1:
+                    break
+                l_pos = l_idx + len(lom_sig)
+                w_start = l_idx + len(lom_sig)
+                w_i = 0
+                while w_start + w_i < len(data) and w_i < 24 and data[w_start + w_i] in (0x00, 0x20, 0x3A, 0x3D):
+                    w_i += 1
+                s_off = w_start + w_i
+                if s_off in written_offs or s_off + 12 > len(data):
+                    continue
+                if re.match(rb'^[0-9A-Fa-f]{12}(?![0-9A-Fa-f])', bytes(data[s_off:s_off+13])):
+                    hx = f"<a href='hexjump:///0x{s_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{s_off:X}</a>"
+                    if bytes(data[s_off:s_off+12]).upper() == mac_12asc:
+                        _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> {lom_sig.decode()} = '{mac_fmt}' intact @ {hx}")
+                        preserved += 1
+                    else:
+                        data[s_off:s_off+12] = mac_12asc
+                        _log(f"  - <font color='#ffd600'><b>[INJECTED ASCII_HEX12]</b></font> {lom_sig.decode()} = '{mac_fmt}' @ {hx}")
+                        injected += 1
+                    written_offs.add(s_off)
+
+        # Gather explicit candidate offsets from profile/all_occurrences (filtering out bogus ME/Descriptor offsets)
+        cand_slots = []
+        if target_off is not None:
+            cand_slots.append((target_off, end_off, explicit_enc or "HEX", "profile offset"))
+        if all_occ_macs:
+            for occ in all_occ_macs:
+                o_s = occ.get("offset", "")
+                if o_s and str(o_s).startswith("0x"):
+                    try:
+                        o_i = int(o_s, 16)
+                        cand_slots.append((o_i, None, occ.get("encoding", "HEX"), occ.get("location", "occurrence")))
+                    except Exception:
+                        pass
+
+        for c_off, c_end, c_enc, c_lbl in cand_slots:
+            if c_off in written_offs or c_off < 0 or c_off + 6 > len(data):
+                continue
+            # Reject offsets inside GbE (already handled cleanly with checksum above)
+            if any(gs <= c_off < ge for gs, ge in gbe_bank_ranges):
+                continue
+            # Safety Guard: Reject Flash Descriptor or Intel ME $CPD headers (false positives from older profiles)
+            if bytes(data[c_off:c_off+4]) in (b"$CPD", b"$FPT", b"\x5A\xA5\xF0\x0F", b"\xAA\x55\x00\x00"):
+                continue
+            if gbe_base is None and c_off < 0x10000:
+                continue
+
+            hx = f"<a href='hexjump:///0x{c_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{c_off:X}</a>"
+            slot_slice = bytes(data[c_off : min(len(data), c_off + 18)])
+
+            # Detect exact format of target slot
+            if re.match(rb'^[0-9A-Fa-f]{12}(?:[\x00\xff]|$)', slot_slice[:13]):
+                if slot_slice[:12].upper() == mac_12asc:
+                    _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> MAC Address = '{mac_fmt}' intact @ {hx}")
+                    preserved += 1
+                else:
+                    data[c_off : c_off + 12] = mac_12asc
+                    _log(f"  - <font color='#ffd600'><b>[INJECTED ASCII_HEX12]</b></font> via {c_lbl}: MAC = '{mac_fmt}' @ {hx} (12B)")
+                    injected += 1
+                written_offs.add(c_off)
+            elif re.match(rb'^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}', slot_slice[:17]):
+                if slot_slice[:17].upper().replace(b"-", b":") == mac_17colon:
+                    _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> MAC Address = '{mac_fmt}' intact @ {hx}")
+                    preserved += 1
+                else:
+                    data[c_off : c_off + 17] = mac_17colon
+                    _log(f"  - <font color='#ffd600'><b>[INJECTED ASCII]</b></font> via {c_lbl}: MAC = '{mac_fmt}' @ {hx} (17B)")
+                    injected += 1
+                written_offs.add(c_off)
+            elif str(c_enc).upper() in ("HEX", "BYTE", "RAW") and (c_end is None or c_end - c_off == 6):
+                # Only write raw 6B HEX to target_off if target slot is blank/FF/00 or previously populated 6B MAC slot
+                # Avoid blind overwrite of unrelated code/data if NVRAM shifted
+                if bytes(data[c_off:c_off+6]) == mac_6b:
+                    _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> MAC Address = '{mac_fmt}' intact @ {hx}")
+                    preserved += 1
+                    written_offs.add(c_off)
+
+        return injected, preserved, written_offs
+
+    @staticmethod
+    def _inject_feature_byte(data: bytearray, val_str: str, target_off: int = None,
+                             end_off: int = None, explicit_enc: str = None, log_cb=None) -> str:
+        """
+        Dedicated HP Feature Byte injector supporting:
+          1. EDK2 'FactoryConfig' EFI Variable (UTF-16LE, handles multi-part space-separated blocks cleanly)
+          2. AMI NVAR 'FBYTE#...' OEM string
+          Returns: 'PRESERVED', 'INJECTED', or 'NOT_FOUND'.
+        """
+        def _log(m):
+            if log_cb:
+                log_cb(m)
+
+        val_clean = val_str.strip().rstrip(";")
+        if not val_clean:
+            return "NOT_FOUND"
+
+        # Build UTF-16LE payload for FactoryConfig (split space-separated segments into null-terminated UTF-16LE strings)
+        parts = [p.strip() for p in val_clean.split() if p.strip()]
+        fc_payload_parts = b"\x00\x00".join(p.encode("utf-16le") for p in parts) + b"\x00\x00"
+
+        # ── 1. EDK2 FactoryConfig EFI Variable ─────────────────────────────────
+        fc_vars = DMIInjector._find_active_efi_vars(data, "FactoryConfig")
+        if fc_vars:
+            for fv in fc_vars:
+                v_off = fv["val_off"]
+                dsz = fv["data_size"]
+                if len(fc_payload_parts) > dsz:
+                    continue
+                cur_slice = bytes(data[v_off : v_off + dsz])
+                # Check if already present
+                if all(p.encode("utf-16le") in cur_slice for p in parts):
+                    hx = f"<a href='hexjump:///0x{v_off:X}' style='color:#00ff41;text-decoration:underline;'>0x{v_off:X}</a>"
+                    _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> Feature Byte = '{val_clean}' intact in FactoryConfig @ {hx}")
+                    return "PRESERVED"
+
+                new_payload = fc_payload_parts + b"\x00" * (dsz - len(fc_payload_parts))
+                data[v_off : v_off + dsz] = new_payload
+                hx = f"<a href='hexjump:///0x{v_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{v_off:X}</a>"
+                _log(f"  - <font color='#ffd600'><b>[INJECTED UTF-16LE]</b></font> via FactoryConfig: Feature Byte = '{val_clean}' @ {hx} ({dsz}B)")
+                return "INJECTED"
+
+        # ── 2. AMI NVAR FBYTE# slot ────────────────────────────────────────────
+        fb_m = re.search(rb'FBYTE#([^\x00]{1,120})\x00', bytes(data))
+        if fb_m:
+            slot_off = fb_m.start(1)
+            old_raw = fb_m.group(1)
+            has_semi = old_raw.endswith(b";")
+            asc_bytes = val_clean.encode("ascii", errors="ignore") + (b";" if has_semi else b"")
+            if len(asc_bytes) <= len(old_raw):
+                if old_raw.rstrip(b";") == val_clean.encode("ascii", errors="ignore"):
+                    hx = f"<a href='hexjump:///0x{slot_off:X}' style='color:#00ff41;text-decoration:underline;'>0x{slot_off:X}</a>"
+                    _log(f"  - <font color='#00ff41'><b>[EXISTS - PRESERVED]</b></font> Feature Byte = '{val_clean}' intact in FBYTE# @ {hx}")
+                    return "PRESERVED"
+                pad_len = len(old_raw) - len(asc_bytes)
+                data[slot_off : slot_off + len(old_raw)] = asc_bytes + b"\x00" * pad_len
+                hx = f"<a href='hexjump:///0x{slot_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{slot_off:X}</a>"
+                _log(f"  - <font color='#ffd600'><b>[INJECTED ASCII]</b></font> via FBYTE# NVAR: Feature Byte = '{val_clean}' @ {hx}")
+                return "INJECTED"
+
+        return "NOT_FOUND"
 
     @staticmethod
     def _write_at(data, off, val_str, field_name, end_off=None, explicit_enc=None, label="offset", log_cb=None):
@@ -561,6 +1002,12 @@ class DMIInjector:
                 val_bytes = bytes.fromhex(clean_hex)
             except Exception:
                 val_bytes = val_str.encode("latin1", errors="replace")
+        elif explicit_enc and explicit_enc.upper() == "ASCII_HEX12":
+            clean_hex = re.sub(r'[^0-9a-fA-F]', '', val_str).upper()
+            val_bytes = clean_hex.encode("ascii")
+        elif field_name.startswith("MAC Address") and re.match(rb'^[0-9A-Fa-f]{12}(?:[\x00\xff]|$)', bytes(data[off:min(len(data), off+13)])):
+            clean_hex = re.sub(r'[^0-9a-fA-F]', '', val_str).upper()
+            val_bytes = clean_hex.encode("ascii")
         elif explicit_enc:
             use_utf16le = (explicit_enc.upper() == "UTF-16LE")
             val_bytes = val_str.encode("utf-16le") if use_utf16le else val_str.encode("latin1", errors="replace")
@@ -599,6 +1046,11 @@ class DMIInjector:
             ok = (rb_bytes == val_bytes)
             rb = ':'.join(f"{b:02X}" for b in rb_bytes)
             enc = "HEX"
+        elif (explicit_enc and explicit_enc.upper() == "ASCII_HEX12") or (field_name.startswith("MAC Address") and val_byte_len == 12):
+            rb_bytes = data[off:off + val_byte_len]
+            ok = (rb_bytes == val_bytes)
+            rb = rb_bytes.decode("latin1", errors="replace")
+            enc = "ASCII_HEX12"
         else:
             rb = (data[off:off + val_byte_len].decode("utf-16le", errors="replace")
                   if use_utf16le
