@@ -41,73 +41,173 @@ def validate_and_trim(candidate_path, target_size, old_bios_region=None, log_cal
 
     diff = cand_size - target_size
 
-    # ── IF OLD BIOS REGION IS PROVIDED: STRICT 2-3 LINE TOPPER & FOOTER LOGIC ───
+    # ── IF OLD BIOS REGION IS PROVIDED: 3-TIER TOPPER, FV & FOOTER ENGINE ──────
     if old_bios_region is not None and len(old_bios_region) >= target_size:
         old_bios_region = old_bios_region[:target_size]
         log_callback("[VALIDATE] Starting Strict 2-3 Line Topper & Footer Matching Engine...")
 
-        # ── 1. EXTRACT FIRST VALID 2-3 LINES (32-48 BYTES) TOPPER IN OLD BIOS ──
-        top_anchor = None
-        top_anchor_offset = 0
-        top_anchor_len = 48  # 3 lines
+        def _is_meaningful_slice(blk: bytes, min_len: int = 32) -> bool:
+            """Reject blank/low-entropy padding prefixes so data.find never spins on 0xFF/0x00 runs."""
+            if len(blk) < min_len:
+                return False
+            head = blk[:min_len]
+            if len(set(head)) < 4:
+                return False
+            if (head.count(b'\xff') + head.count(b'\x00')) > (min_len - 10):
+                return False
+            if (blk.count(b'\xff') + blk.count(b'\x00')) > int(len(blk) * 0.72):
+                return False
+            return True
 
-        for off in range(0, min(0x10000, target_size - 48), 16):
-            blk48 = old_bios_region[off : off + 48]
-            # Valid structured line check: not blank padding
-            if blk48.count(b'\xff') < 38 and blk48.count(b'\x00') < 38:
-                top_anchor = blk48
-                top_anchor_offset = off
-                top_anchor_len = 48
-                break
-
-        if not top_anchor:
-            # Fallback to 2 lines (32 bytes)
-            for off in range(0, min(0x10000, target_size - 32), 16):
-                blk32 = old_bios_region[off : off + 32]
-                if blk32.count(b'\xff') < 26 and blk32.count(b'\x00') < 26:
-                    top_anchor = blk32
-                    top_anchor_offset = off
-                    top_anchor_len = 32
+        def _extract_topper_anchors(buf: bytes, size: int, max_anchors: int = 6):
+            """Fast 4KB page-skip scan across full BIOS region to collect structured anchors."""
+            anchors = []
+            seen_offs = set()
+            page_step = 0x1000
+            blank_ff = b"\xff" * page_step
+            blank_00 = b"\x00" * page_step
+            for page_off in range(0, size - 32, page_step):
+                page_end = min(size, page_off + page_step)
+                page_len = page_end - page_off
+                page = buf[page_off:page_end]
+                if page_len == page_step and (page == blank_ff or page == blank_00):
+                    continue
+                if (page.count(b'\xff') + page.count(b'\x00')) >= page_len - 24:
+                    continue
+                for off in range(page_off, min(page_end, size - 48), 16):
+                    blk48 = buf[off : off + 48]
+                    if _is_meaningful_slice(blk48, 32):
+                        anchors.append((off, blk48))
+                        seen_offs.add(off)
+                        break
+                else:
+                    for off in range(page_off, min(page_end, size - 32), 16):
+                        blk32 = buf[off : off + 32]
+                        if _is_meaningful_slice(blk32, 32):
+                            anchors.append((off, blk32))
+                            seen_offs.add(off)
+                            break
+                if len(anchors) >= max_anchors:
                     break
 
-        if not top_anchor:
+            # Also collect Code/BootBlock UEFI Firmware Volume (_FVH) headers (skipping NVRAM $VSS)
+            fv_pos = 0
+            fv_added = 0
+            while fv_added < 6:
+                fi = buf.find(b"_FVH", fv_pos)
+                if fi == -1:
+                    break
+                fv_pos = fi + 4
+                hdr_off = fi - 40
+                sig_off = hdr_off + 16  # Skip 16-byte ZeroVector so all 48B are GUID + FVSize + _FVH
+                if hdr_off < 0 or sig_off + 48 > size or hdr_off in seen_offs or sig_off in seen_offs:
+                    continue
+                if b"$VSS" in buf[hdr_off : min(size, hdr_off + 256)]:
+                    continue
+                fv_blk = buf[sig_off : sig_off + 48]
+                if _is_meaningful_slice(fv_blk, 32):
+                    anchors.append((sig_off, fv_blk))
+                    seen_offs.add(hdr_off)
+                    seen_offs.add(sig_off)
+                    fv_added += 1
+            return anchors
+
+        def _find_anchor_starts(anchor: bytes, anchor_off: int, max_hits: int = 32):
+            starts = []
+            seen = set()
+            for needle in (anchor, anchor[:32]) if len(anchor) == 48 else (anchor,):
+                if not _is_meaningful_slice(needle, min(32, len(needle))) and len(set(needle)) < 4:
+                    continue
+                pos = data.find(needle)
+                while pos != -1:
+                    calc_start = pos - anchor_off
+                    if 0 <= calc_start <= diff and calc_start not in seen:
+                        seen.add(calc_start)
+                        starts.append(calc_start)
+                        if len(starts) >= max_hits:
+                            return starts
+                    pos = data.find(needle, pos + 1)
+                if starts:
+                    return starts
+            return starts
+
+        anchors = _extract_topper_anchors(old_bios_region, target_size)
+        if not anchors:
             log_callback("[ERROR] Could not extract valid 2-3 line Topper from backup BIOS.")
             return None, 0, 0
 
+        top_anchor_offset, top_anchor = anchors[0]
+        top_anchor_len = len(top_anchor)
         num_lines = top_anchor_len // 16
         log_callback(f"[VALIDATE] Backup Topper: {num_lines} lines ({top_anchor_len} bytes) at offset 0x{top_anchor_offset:X}")
 
-        # ── 2. MANDATORY TOPPER MATCH IN OFFICIAL CANDIDATE ──────────────────
-        pos = data.find(top_anchor)
-        valid_candidates = []
-        while pos != -1:
-            calc_start = pos - top_anchor_offset
-            if 0 <= calc_start <= diff:
-                valid_candidates.append(calc_start)
-            pos = data.find(top_anchor, pos + 1)
+        tail_check_len = 48
+        old_tail = old_bios_region[-tail_check_len:]
+        is_bottom_blank = (old_tail.count(b'\xff') >= tail_check_len - 4) or (old_tail.count(b'\x00') >= tail_check_len - 4)
 
-        # If 48B didn't match, also try 32B (2 lines) at same offset
-        if not valid_candidates and top_anchor_len == 48:
-            top_anchor_32 = top_anchor[:32]
-            pos = data.find(top_anchor_32)
-            while pos != -1:
-                calc_start = pos - top_anchor_offset
-                if 0 <= calc_start <= diff:
-                    valid_candidates.append(calc_start)
-                pos = data.find(top_anchor_32, pos + 1)
+        valid_candidates = _find_anchor_starts(top_anchor, top_anchor_offset)
+        matched_offset_used = top_anchor_offset
+
+        # Tier 2: Secondary structured / Code _FVH anchors paired with Reset Vector verification
+        if not valid_candidates and len(anchors) > 1:
+            for alt_off, alt_blk in anchors[1:]:
+                alt_starts = _find_anchor_starts(alt_blk, alt_off)
+                if not alt_starts:
+                    continue
+                if not is_bottom_blank:
+                    footer_verified = [
+                        st for st in alt_starts
+                        if data[st + target_size - 16 : st + target_size] == old_tail[-16:]
+                    ]
+                    if footer_verified:
+                        valid_candidates = footer_verified
+                        matched_offset_used = alt_off
+                        num_lines = len(alt_blk) // 16
+                        break
+                else:
+                    valid_candidates = alt_starts
+                    matched_offset_used = alt_off
+                    num_lines = len(alt_blk) // 16
+                    break
+
+        # Tier 3: Major BIOS update fallback — Reset Vector + matching _FVH volume geometry
+        if not valid_candidates and not is_bottom_blank:
+            old_fv_offs = []
+            fv_i = old_bios_region.find(b"_FVH")
+            while fv_i != -1 and len(old_fv_offs) < 16:
+                if fv_i >= 40:
+                    old_fv_offs.append(fv_i - 40)
+                fv_i = old_bios_region.find(b"_FVH", fv_i + 4)
+            # Exact scan for Reset Vector tail[-16:] in candidate
+            rv_sig = old_tail[-16:]
+            if len(set(rv_sig)) >= 3:
+                pos = data.find(rv_sig, target_size - 16)
+                while pos != -1:
+                    cand_st = pos + 16 - target_size
+                    if 0 <= cand_st <= diff:
+                        # Verify leading blank boundary OR at least 2 _FVH signatures at exact backup positions
+                        sl = data[cand_st : cand_st + target_size]
+                        fv_matches = sum(1 for fvo in old_fv_offs if 0 <= fvo <= target_size - 48 and sl[fvo + 40 : fvo + 44] == b"_FVH")
+                        blank_match = (
+                            top_anchor_offset >= 0x10000
+                            and sl[:0x1000].count(b'\xff') >= 4080
+                            and old_bios_region[:0x1000].count(b'\xff') >= 4080
+                        )
+                        if fv_matches >= 2 or blank_match:
+                            valid_candidates = [cand_st]
+                            matched_offset_used = target_size - 16
+                            log_callback(f"[INFO] Major BIOS version update matched via Reset Vector + Firmware Volume geometry ({fv_matches} FV matches).")
+                            break
+                    pos = data.find(rv_sig, pos + 1)
 
         if not valid_candidates:
             log_callback("[ERROR] MANDATORY TOPPER MISMATCH: Top 2-3 lines of backup BIOS not found in official candidate.")
             log_callback("[ERROR] Verification Failed: Operation Aborted because Topper did not match.")
             return None, 0, 0
 
-        log_callback(f"[SUCCESS] Top {num_lines} lines (Topper) matched in official candidate at offset +{valid_candidates[0]} bytes.")
+        log_callback(f"[SUCCESS] Top {num_lines} lines (Topper @ 0x{matched_offset_used:X}) matched in official candidate at offset +{valid_candidates[0]} bytes.")
 
         # ── 3. BOTTOM (FOOTER) DATA ANALYSIS & CUTTING LOGIC ──────────────────
-        tail_check_len = 48
-        old_tail = old_bios_region[-tail_check_len:]
-        is_bottom_blank = (old_tail.count(b'\xff') >= tail_check_len - 4) or (old_tail.count(b'\x00') >= tail_check_len - 4)
-
         best_cand_start = -1
         if not is_bottom_blank:
             # Case 1: Backup BIOS bottom HAS valid data -> Verify bottom 3 lines in candidate

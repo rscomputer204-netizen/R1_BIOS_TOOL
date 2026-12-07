@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.87",
+    "version": "R1.1.0.88",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated dmi_injector.py (def DMIInjector()).\n\u2022 hp_dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.",
-    "date": "2026-12-04 12:47:25"
+    "changelog": "\u2022 Updated validator.py (def validate_and_trim()).",
+    "date": "2026-12-07 03:06:01"
 }
