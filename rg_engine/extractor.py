@@ -77,10 +77,13 @@ def safe_path(p: str) -> str:
     return p_abs
 
 
+PRIMARY_FALLBACK_EXTENSIONS = (".rom", ".fd", ".cap", ".fl1", ".bio", ".wph", ".img", ".bios", ".flash")
+
+
 def list_extracted_files(dest_dir, log_callback=print):
     """
-    Recursively scans dest_dir and returns ONLY .bin firmware files from official update.
-    Filters out any non-binary files (txt, exe, dll, ini, log, xml, etc.).
+    Recursively scans dest_dir and returns primary firmware files (.bin, .fl1, .cap, .fd, .rom, etc.).
+    Filters out non-firmware files (txt, exe, dll, ini, log, xml, etc.).
     Uses safe extended-length paths on Windows.
     """
     bin_files = []
@@ -93,14 +96,14 @@ def list_extracted_files(dest_dir, log_callback=print):
             ext = os.path.splitext(f)[1].lower()
             if ext == ".bin":
                 bin_files.append(full_path)
-            elif ext in (".rom", ".fd", ".cap"):
+            elif ext in PRIMARY_FALLBACK_EXTENSIONS:
                 fallback_files.append(full_path)
 
     selected_files = bin_files if bin_files else fallback_files
 
     if not selected_files:
-        log_callback("[WARNING] No .bin firmware files found in extracted package.")
+        log_callback("[WARNING] No firmware files (.bin/.fl1/.cap/.fd/.rom) found in extracted package.")
     else:
-        log_callback(f"[INFO] Filtered {len(selected_files)} .bin firmware file(s) from extracted package.")
+        log_callback(f"[INFO] Filtered {len(selected_files)} firmware file(s) from extracted package.")
 
     return selected_files

@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.88",
+    "version": "R1.1.0.89",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated validator.py (def validate_and_trim()).",
-    "date": "2026-12-07 03:06:01"
+    "changelog": "\u2022 extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated validator.py (def validate_and_trim()).",
+    "date": "2026-12-07 09:06:01"
 }

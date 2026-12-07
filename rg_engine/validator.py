@@ -200,6 +200,67 @@ def validate_and_trim(candidate_path, target_size, old_bios_region=None, log_cal
                             break
                     pos = data.find(rv_sig, pos + 1)
 
+        # Tier 3b: Lenovo Split EC (_EC\x01 / prefix) + UEFI FV Capsule (.FL1) Reconstruction
+        if not valid_candidates and old_bios_region[:4] == b"_EC\x01":
+            first_fv_hdr = None
+            fi = old_bios_region.find(b"_FVH")
+            while fi != -1:
+                if fi >= 40 and (fi - 40) >= 0x40000:
+                    first_fv_hdr = fi - 40
+                    break
+                fi = old_bios_region.find(b"_FVH", fi + 4)
+
+            if first_fv_hdr is not None and target_size > first_fv_hdr + 0x10000:
+                fv_span = target_size - first_fv_hdr
+                fv_anchors = _extract_topper_anchors(old_bios_region[first_fv_hdr:], fv_span, max_anchors=6)
+                fv_start = None
+                for rel_off, f_blk in fv_anchors:
+                    for needle in (f_blk, f_blk[:32]) if len(f_blk) == 48 else (f_blk,):
+                        if not _is_meaningful_slice(needle, min(32, len(needle))):
+                            continue
+                        pos = data.find(needle)
+                        while pos != -1:
+                            cand_fv_st = pos - rel_off
+                            if 0 <= cand_fv_st and cand_fv_st + fv_span <= cand_size:
+                                rv_tail = data[cand_fv_st + fv_span - 16 : cand_fv_st + fv_span]
+                                if rv_tail[-2:] in (b"\xfe\xff", b"\xff\xff") or b"\xe9" in rv_tail or b"\xea" in rv_tail:
+                                    fv_start = cand_fv_st
+                                    break
+                            pos = data.find(needle, pos + 1)
+                        if fv_start is not None:
+                            break
+                    if fv_start is not None:
+                        break
+
+                if fv_start is not None:
+                    # Reconstruct prefix [0:first_fv_hdr]: prefer companion .FL2 EC if present, else keep backup EC prefix
+                    prefix_buf = bytearray(old_bios_region[:first_fv_hdr])
+                    ec_source = "Backup EC Prefix Preserved"
+                    if isinstance(candidate_path, str):
+                        cand_stem = os.path.splitext(candidate_path)[0]
+                        for fl2_ext in (".FL2", ".fl2"):
+                            fl2_path = cand_stem + fl2_ext
+                            if os.path.exists(fl2_path):
+                                try:
+                                    with open(fl2_path, "rb") as ef:
+                                        fl2_data = ef.read()
+                                    if fl2_data[:4] == b"_EC\x01" and len(fl2_data) <= first_fv_hdr:
+                                        prefix_buf[:len(fl2_data)] = fl2_data
+                                        prefix_buf[len(fl2_data):] = b"\xff" * (first_fv_hdr - len(fl2_data))
+                                        ec_source = f"Updated EC via {os.path.basename(fl2_path)} ({len(fl2_data)}B)"
+                                except Exception:
+                                    pass
+                                break
+
+                    reconstructed = bytes(prefix_buf) + data[fv_start : fv_start + fv_span]
+                    head_removed = fv_start
+                    foot_removed = cand_size - (fv_start + fv_span)
+                    log_callback(
+                        f"[SUCCESS] [OK] Lenovo Split UEFI Capsule Matched: FV Offset +0x{fv_start:X} -> 0x{first_fv_hdr:X} ({fv_span}B) | {ec_source}"
+                    )
+                    log_callback(f"[INFO] Header Removed: {head_removed} bytes | Footer Removed: {foot_removed} bytes | Output: {len(reconstructed)} bytes")
+                    return reconstructed, head_removed, foot_removed
+
         if not valid_candidates:
             log_callback("[ERROR] MANDATORY TOPPER MISMATCH: Top 2-3 lines of backup BIOS not found in official candidate.")
             log_callback("[ERROR] Verification Failed: Operation Aborted because Topper did not match.")
