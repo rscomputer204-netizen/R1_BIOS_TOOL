@@ -326,9 +326,10 @@ class R1ExtractorWindow(QMainWindow):
         hdr_layout.addLayout(title_box)
         hdr_layout.addStretch()
 
-        engine_chip = QLabel("ENGINE: 100% NATIVE IN-HOUSE", self)
-        engine_chip.setStyleSheet("background: #0c2438; color: #38bdf8; border: 1px solid #0284c7; border-radius: 4px; padding: 5px 12px; font-size: 11px; font-weight: 700; font-family: 'Segoe UI', Consolas, sans-serif; letter-spacing: 0.5px;")
-        hdr_layout.addWidget(engine_chip)
+        self.engine_chip = QLabel("ENGINE: 100% NATIVE IN-HOUSE", self)
+        self.engine_chip.setStyleSheet("background: #0c2438; color: #38bdf8; border: 1px solid #0284c7; border-radius: 4px; padding: 5px 12px; font-size: 11px; font-weight: 700; font-family: 'Segoe UI', Consolas, sans-serif; letter-spacing: 0.5px;")
+        hdr_layout.addWidget(self.engine_chip)
+        self.engine_chip.hide()
         main_layout.addLayout(hdr_layout)
 
         # 2. Interactive Drag & Drop Zone (Click to Browse)
@@ -337,16 +338,16 @@ class R1ExtractorWindow(QMainWindow):
         self.drop_zone.clicked.connect(self._browse_input)
         main_layout.addWidget(self.drop_zone)
 
-        # 3. File Info & Auto-Destination Card
-        info_frame = QFrame(self)
-        info_frame.setStyleSheet("""
+        # 3. File Info & Auto-Destination Card (Hidden from user UI as requested)
+        self.info_frame = QFrame(self)
+        self.info_frame.setStyleSheet("""
             QFrame {
                 background: #0b111a;
                 border: 1px solid #1a2536;
                 border-radius: 6px;
             }
         """)
-        info_layout = QVBoxLayout(info_frame)
+        info_layout = QVBoxLayout(self.info_frame)
         info_layout.setContentsMargins(12, 10, 12, 10)
         info_layout.setSpacing(8)
 
@@ -377,7 +378,8 @@ class R1ExtractorWindow(QMainWindow):
         dest_row.addWidget(self.dest_display, 1)
         info_layout.addLayout(dest_row)
 
-        main_layout.addWidget(info_frame)
+        main_layout.addWidget(self.info_frame)
+        self.info_frame.hide()
 
         # 4. Action Row (Start Extraction & Open Output Folder)
         action_row = QHBoxLayout()

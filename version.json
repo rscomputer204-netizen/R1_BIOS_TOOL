@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.91",
+    "version": "R1.1.0.92",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 r1_extractor_core.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 r1_extractor_gui.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 all_rg_clean_engine: Removed direct hex injection mode, enhanced exact FIT XML partition matching, fixed 8.3 short-path folder detection.\n\u2022 fit_automator: Strengthened decompiled layout verification and safety gates.\n\u2022 Removed deprecated file: image.map",
-    "date": "2026-12-08 05:25:27"
+    "changelog": "\u2022 r1_extractor_gui.py: Enhanced firmware extraction routines for OEM update packages.",
+    "date": "2026-12-08 05:54:42"
 }
