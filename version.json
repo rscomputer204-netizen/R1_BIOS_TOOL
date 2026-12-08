@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.89",
+    "version": "R1.1.0.90",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated validator.py (def validate_and_trim()).",
-    "date": "2026-12-07 09:06:01"
+    "changelog": "\u2022 r1_extractor_core.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated dmi_injector.py (def DMIInjector()).\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated validator.py (def validate_and_trim()).",
+    "date": "2026-12-08 01:41:55"
 }

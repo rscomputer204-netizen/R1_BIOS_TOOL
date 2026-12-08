@@ -289,6 +289,306 @@ class DMIInjector:
         return ("NOT_FOUND", "Value not found in target binary", None)
 
     @staticmethod
+    def _resolve_offset(off_str, end_str="", rel_str="", reg_name="", regions_map=None):
+        """Resolve (target_off, target_end) from region-relative metadata or absolute hex string."""
+        target_off = None
+        target_end = None
+        if rel_str and reg_name and regions_map:
+            for r_n, r_i in regions_map.items():
+                if r_n.upper() == reg_name.upper():
+                    try:
+                        rel_int = int(rel_str, 16) if str(rel_str).lower().startswith("0x") else int(rel_str)
+                        target_off = r_i["offset"] + rel_int
+                        if end_str and off_str:
+                            s_o = int(off_str, 16) if str(off_str).lower().startswith("0x") else int(off_str)
+                            e_o = int(end_str, 16) if str(end_str).lower().startswith("0x") else int(end_str)
+                            target_end = target_off + (e_o - s_o)
+                        break
+                    except Exception:
+                        pass
+        if target_off is None and off_str and str(off_str).strip() not in ("N/A", "UNKNOWN", "None", ""):
+            try:
+                s = str(off_str).strip()
+                target_off = int(s, 16) if s.lower().startswith("0x") else int(s)
+                if end_str and str(end_str).strip() not in ("N/A", "UNKNOWN", "None", ""):
+                    es = str(end_str).strip()
+                    target_end = int(es, 16) if es.lower().startswith("0x") else int(es)
+            except Exception:
+                pass
+        return target_off, target_end
+
+    @staticmethod
+    def _is_in_vss_free_tail(data: bytearray, off: int) -> bool:
+        """Return True if `off` points into unallocated 0xFF tail space of a UEFI $VSS NVRAM store."""
+        if off < 0 or off + 16 > len(data):
+            return False
+        if data[off : off + 16] != b"\xff" * 16:
+            return False
+        # Look backward up to 128 KB for a $VSS store signature
+        win_start = max(0, off - 0x20000)
+        vss_idx = bytes(data).rfind(b"$VSS", win_start, off)
+        if vss_idx == -1:
+            return False
+        # Check if off sits inside an active/deleted AA 55 variable before off
+        last_aa55 = bytes(data).rfind(b"\xaa\x55", vss_idx, off)
+        if last_aa55 != -1 and last_aa55 + 44 <= off:
+            state = data[last_aa55 + 2]
+            if state in (0x3F, 0x7F, 0xFE):
+                # Estimate payload end from standard 44/48/60-byte EFI header
+                for hsz in (60, 48, 44):
+                    if last_aa55 + hsz <= off:
+                        nsz = int.from_bytes(data[last_aa55 + hsz - 24 : last_aa55 + hsz - 20], "little")
+                        dsz = int.from_bytes(data[last_aa55 + hsz - 20 : last_aa55 + hsz - 16], "little")
+                        if 2 <= nsz <= 128 and 1 <= dsz <= 4096 and last_aa55 + hsz + nsz + dsz > off:
+                            return False
+        return True
+
+    @staticmethod
+    def _is_safe_string_slot(data: bytearray, off: int, val_str: str,
+                             explicit_enc: str = None, end_off: int = None,
+                             has_native_slot: bool = False) -> bool:
+        """
+        Guard against corrupting unrelated firmware code/headers or polluting $VSS NVRAM
+        free 0xFF space when an old .dmi offset does not match a shifted target BIOS layout.
+        """
+        if off is None or off < 0 or off >= len(data):
+            return False
+        if data[off : off + 2] == b"\xAA\x55":
+            return False
+        if has_native_slot and DMIInjector._is_in_vss_free_tail(data, off):
+            return False
+        is_hex = bool(explicit_enc and explicit_enc.upper() in ("HEX", "BYTE", "RAW", "UUID", "ASCII_HEX12"))
+        chk_len = (end_off - off) if (end_off and end_off > off) else max(8, min(len(val_str), 16))
+        if DMIInjector._is_slot_blank_or_dummy(data, off, chk_len):
+            return True
+        if is_hex:
+            # Allow hex slot only if not printable ASCII text header or EFI signature
+            probe = bytes(data[off : min(len(data), off + chk_len)])
+            return not probe.startswith((b"_FVH", b"$FPT", b"NVAR", b"$VSS", b"DVAR"))
+
+        # Check whether target bytes at `off` actually contain printable UTF-16LE or ASCII text
+        probe = bytes(data[off : min(len(data), off + 16)])
+        if len(probe) >= 6:
+            # UTF-16LE readable prefix: pairs of (printable ASCII, 0x00)
+            u16_ok = sum(
+                1 for i in range(0, len(probe) - 1, 2)
+                if (0x20 <= probe[i] <= 0x7E and probe[i + 1] == 0x00)
+            )
+            if u16_ok >= 3:
+                return True
+            # ASCII readable prefix (at least 4 printable chars before null/padding)
+            asc_run = 0
+            for b in probe:
+                if 0x20 <= b <= 0x7E:
+                    asc_run += 1
+                else:
+                    break
+            if asc_run >= 4:
+                return True
+        return False
+
+    @staticmethod
+    def _discover_target_slots(data: bytearray) -> dict:
+        """
+        Dynamically locate DMI slots (including shifted NVRAM copies & mirrors) inside target binary.
+        Returns {field_name: [(offset, end_offset, encoding, current_val_str), ...]}.
+        """
+        slots = {}
+        seen_by_field = {}
+        raw_bytes = bytes(data)
+
+        def _add_slot(fname: str, off: int, end_o: int, enc: str, cur_val: str):
+            if off is None or off < 0 or off >= len(data):
+                return
+            seen = seen_by_field.setdefault(fname, set())
+            if off in seen:
+                return
+            seen.add(off)
+            slots.setdefault(fname, []).append((off, end_o, enc, cur_val))
+
+        # 1. HP GUID-based blocks (captures multiple NVRAM/VSS copies at shifted offsets)
+        try:
+            from hp_dmi_extractor import HPDMIExtractor
+            for gname, extract_fn, win in (
+                ("HP_MUD", HPDMIExtractor._extract_from_mud_block, 512),
+                ("HP_CSN", HPDMIExtractor._extract_csn_block, 256),
+                ("HP_SKU", HPDMIExtractor._extract_sku_block, 256),
+                ("HP_MODEL", HPDMIExtractor._extract_model_block, 256),
+            ):
+                guid_b = HPDMIExtractor.HP_GUIDS.get(gname)
+                if not guid_b:
+                    continue
+                for g_off, blk in HPDMIExtractor._find_guid_blocks(raw_bytes, guid_b, window=win):
+                    b_start = max(0, g_off - 64)
+                    ext = extract_fn(blk)
+                    for k, v in ext.items():
+                        if not v:
+                            continue
+                        if k == "Alt Models" and isinstance(v, list):
+                            for alt_m in v:
+                                loc = HPDMIExtractor._locate_field_in_block(blk, b_start, alt_m)
+                                if loc:
+                                    _add_slot("Board Model", loc[0], loc[1], loc[3], alt_m)
+                            continue
+                        if k == "Serial Number (CSN)":
+                            loc = HPDMIExtractor._locate_field_in_block(blk, b_start, v)
+                            if loc:
+                                _add_slot("Serial Number", loc[0], loc[1], loc[3], v)
+                            continue
+                        if isinstance(v, str):
+                            loc = HPDMIExtractor._locate_field_in_block(blk, b_start, v)
+                            if loc:
+                                _add_slot(k, loc[0], loc[1], loc[3], v)
+        except Exception:
+            pass
+
+        # 2. AMI NVAR DmiVar slots (all occurrences in target)
+        ami_dmi_map = (
+            (b"DmiVar0100010500\x00", "System Model"),
+            (b"DmiVar0100010700\x00", "Serial Number"),
+            (b"DmiVar0100011900\x00", "Product Number"),
+            (b"DmiVar0200020500\x00", "Board ID"),
+            (b"DmiVar0200020700\x00", "System Board CT"),
+        )
+        for d_sig, d_key in ami_dmi_map:
+            pos = 0
+            while True:
+                d_idx = raw_bytes.find(d_sig, pos)
+                if d_idx == -1:
+                    break
+                pos = d_idx + len(d_sig)
+                v_start = d_idx + len(d_sig)
+                v_end = raw_bytes.find(b"\x00", v_start, min(len(raw_bytes), v_start + 96))
+                if v_end != -1 and v_end > v_start:
+                    d_val = raw_bytes[v_start:v_end].decode("ascii", errors="ignore").strip()
+                    if d_val and len(d_val) >= 3:
+                        _add_slot(d_key, v_start, v_end, "ASCII", d_val)
+
+        return slots
+
+    @staticmethod
+    def _sync_mirror_occurrences(data: bytearray, field_name: str, write_val: str,
+                                 all_occ_list: list, target_slots_list: list,
+                                 donor_old_vals: set, regions_map: dict,
+                                 written_offsets: set, explicit_enc: str,
+                                 log_cb=None) -> tuple:
+        """
+        Synchronize all mirror & shifted target copies of a DMI field.
+        Returns (injected_inc, preserved_inc).
+        """
+        inj_inc = 0
+        pres_inc = 0
+
+        # A. Write to all discovered native slots in the target BIOS (handles shifted NVRAM offsets & dual VSS copies)
+        for t_off, t_end, t_enc, t_cur in target_slots_list:
+            if t_off in written_offsets:
+                continue
+            m_st, _, _ = DMIInjector.check_field_presence(
+                data, f"{field_name} (native)", write_val,
+                target_off=t_off, explicit_enc=t_enc, end_off=t_end
+            )
+            if m_st == "ALREADY_PRESENT_OFFSET":
+                pres_inc += 1
+                written_offsets.add(t_off)
+                continue
+            # Ensure new value fits within current slot allocation + trailing null/FF slack
+            use_u16 = (t_enc.upper() == "UTF-16LE")
+            req_b = len(write_val.encode("utf-16le" if use_u16 else "latin1", errors="replace"))
+            avail = DMIInjector._find_alloc(data, t_off, use_u16, 0)
+            slack_end = t_off + avail
+            term_bytes = (0x00, 0xFF)
+            while slack_end < min(len(data), t_off + avail + 64) and data[slack_end] in term_bytes:
+                slack_end += 1
+            max_cap = slack_end - t_off - (2 if use_u16 else 1)
+            if req_b > max(avail, max_cap):
+                continue
+            if DMIInjector._write_at(
+                data, t_off, write_val, f"{field_name} (shifted slot)",
+                end_off=max(t_end or 0, t_off + req_b), explicit_enc=t_enc,
+                label="shifted native slot", log_cb=log_cb
+            ):
+                written_offsets.add(t_off)
+                inj_inc += 1
+
+        # B. Write to saved AllOccurrences mirror locations (when safe / unshifted / region-relative aligned)
+        for occ in all_occ_list:
+            occ_off_str = occ.get("offset", "")
+            occ_type = occ.get("type", "secondary")
+            occ_val = occ.get("value", write_val)
+            occ_enc = occ.get("encoding", explicit_enc)
+            occ_reg = occ.get("location", "")
+            occ_rel = occ.get("relative_offset", "")
+
+            target_val = occ_val if occ_type == "board" else write_val
+            if not target_val or str(target_val).strip() in ("", "N/A", "None", "Unknown"):
+                continue
+
+            target_occ_off, _ = DMIInjector._resolve_offset(
+                occ_off_str, "", occ_rel, occ_reg, regions_map
+            )
+            if target_occ_off is None or target_occ_off in written_offsets:
+                continue
+
+            m_st, _, _ = DMIInjector.check_field_presence(
+                data, f"{field_name} ({occ_type})", target_val,
+                target_off=target_occ_off, explicit_enc=occ_enc
+            )
+            if m_st == "ALREADY_PRESENT_OFFSET":
+                pres_inc += 1
+                written_offsets.add(target_occ_off)
+                continue
+
+            if not DMIInjector._is_safe_string_slot(
+                data, target_occ_off, target_val, occ_enc, has_native_slot=bool(target_slots_list)
+            ):
+                continue
+
+            lbl_occ = f"mirror occurrence ({occ_reg})" if occ_type != "board" else f"board SKU ({occ_reg})"
+            if DMIInjector._write_at(
+                data, target_occ_off, target_val, f"{field_name} ({occ_type})",
+                explicit_enc=occ_enc, label=lbl_occ, log_cb=log_cb
+            ):
+                written_offsets.add(target_occ_off)
+                inj_inc += 1
+
+        # C. Replace remaining occurrences of old/donor strings discovered in target (shifted mirror broadcast)
+        for d_old in donor_old_vals:
+            if not d_old or d_old.strip() == write_val.strip() or len(d_old.strip()) < 6:
+                continue
+            d_clean = d_old.strip()
+            for enc_name, codec in (("UTF-16LE", "utf-16le"), ("ASCII", "latin1")):
+                old_b = d_clean.encode(codec, errors="replace")
+                new_b = write_val.encode(codec, errors="replace")
+                if len(new_b) > len(old_b):
+                    # Check slack per hit if longer
+                    pass
+                pos = 0
+                hits = 0
+                while hits < 16:
+                    idx = data.find(old_b, pos)
+                    if idx == -1:
+                        break
+                    pos = idx + len(old_b)
+                    if idx in written_offsets:
+                        continue
+                    # Only replace if new string fits within old slot + trailing null/FF slack
+                    term_check_end = idx + len(old_b)
+                    while term_check_end < min(len(data), idx + len(new_b) + 4) and data[term_check_end] in (0x00, 0xFF):
+                        term_check_end += 1
+                    if idx + len(new_b) > term_check_end and len(new_b) > len(old_b):
+                        continue
+                    if DMIInjector._write_at(
+                        data, idx, write_val, f"{field_name} (donor mirror)",
+                        end_off=max(idx + len(old_b), idx + len(new_b)),
+                        explicit_enc=enc_name, label=f"donor mirror ({enc_name})", log_cb=log_cb
+                    ):
+                        written_offsets.add(idx)
+                        inj_inc += 1
+                        hits += 1
+
+        return inj_inc, pres_inc
+
+    @staticmethod
     def inject_fields(data: bytearray, fields: dict, regions_map: dict = None,
                       raw_blocks: dict = None, all_occurrences: dict = None,
                       log_cb=None) -> int:
@@ -312,6 +612,12 @@ class DMIInjector:
         block_injected = 0
         written_offsets = set()
 
+        # Pre-discover native shifted slots & existing donor values inside target BIOS before mutation
+        target_native_slots = DMIInjector._discover_target_slots(data)
+        donor_vals_by_field = {}
+        for fn, slist in target_native_slots.items():
+            donor_vals_by_field[fn] = {s[3] for s in slist if s[3]}
+
         # ─── STRATEGY 0: RAW EFI VARIABLE BLOCKS (e.g. HP_MUD, DELL_DVAR, LENOVO_VPD) ───
         hp_raw_var_map = {
             "HP_MUD": "HP_MUD",
@@ -327,70 +633,55 @@ class DMIInjector:
                     continue
                 block_bytes = bytes.fromhex(hex_data)
 
-                target_b_off = None
-                rel_str = b_info.get("relative_offset", "")
-                reg_name = b_info.get("region", "")
+                target_b_off, _ = DMIInjector._resolve_offset(
+                    b_info.get("start_offset", ""), "", b_info.get("relative_offset", ""),
+                    b_info.get("region", ""), regions_map
+                )
 
-                if rel_str and reg_name and regions_map:
-                    for r_n, r_i in regions_map.items():
-                        if r_n.upper() == reg_name.upper():
-                            try:
-                                rel_int = int(rel_str, 16) if str(rel_str).lower().startswith("0x") else int(rel_str)
-                                target_b_off = r_i['offset'] + rel_int
-                                break
-                            except Exception:
-                                pass
-
-                if target_b_off is None:
-                    off_s = b_info.get("start_offset", "")
-                    if off_s and str(off_s).strip() not in ("N/A", "None", ""):
-                        try:
-                            target_b_off = int(off_s, 16) if str(off_s).lower().startswith("0x") else int(off_s)
-                        except Exception:
-                            pass
-
-                # HP Raw EFI variable auto-alignment (if NVRAM shifted between donor and target BIOS)
+                # HP Raw EFI variable auto-alignment across ALL active/backup variable copies
                 if b_name in hp_raw_var_map:
                     hp_vname = hp_raw_var_map[b_name]
                     target_vars = DMIInjector._find_active_efi_vars(data, hp_vname)
                     if target_vars:
-                        # If Feature Byte / MAC Address has dedicated Strategy 1 handler, defer to Strategy 1 when variable exists
                         if b_name == "HP_FACTORY_CONFIG" and "Feature Byte" in fields:
                             continue
                         if b_name == "HP_EMB_LAN" and "MAC Address" in fields:
                             continue
-                        tv = target_vars[0]
-                        # Extract donor payload bytes from block_bytes
                         vname_u16 = (hp_vname + "\x00").encode("utf-16le")
                         v_idx_in_blk = block_bytes.find(vname_u16)
                         if v_idx_in_blk != -1:
                             donor_payload = block_bytes[v_idx_in_blk + len(vname_u16):]
-                            t_off = tv["val_off"]
-                            t_dsz = tv["data_size"]
-                            hx_t = f"<a href='hexjump:///0x{t_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{t_off:X}</a>"
-                            cur_payload = bytes(data[t_off : t_off + t_dsz])
-                            write_p = donor_payload[:t_dsz] + (b"\x00" * max(0, t_dsz - len(donor_payload)))
-                            if cur_payload == write_p:
-                                _log(f"  - <font color='#00ff41'><b>[BLOCK PRESERVED]</b></font> {b_name} ({hp_vname}) already identical @ {hx_t}")
-                                block_preserved += 1
-                                continue
-                            # Only restore whole block payload if target is wiped/blank/placeholder or BuildId needs update
-                            is_t_wiped = all(b in (0x00, 0xFF) for b in cur_payload)
-                            if is_t_wiped or b_name == "HP_BUILD_ID":
-                                data[t_off : t_off + t_dsz] = write_p
-                                _log(f"  - <font color='#ffd600'><b>[BLOCK RESTORED]</b></font> {b_name} ({hp_vname} payload) updated @ {hx_t}")
-                                block_injected += 1
-                                continue
-                            else:
-                                # Preserve target's populated HP_MUD structure unless key fields missing
-                                has_any = any(
-                                    (str(fv.get("value", "")).strip().encode("utf-16le") in cur_payload)
-                                    for _, fv in fields.items() if len(str(fv.get("value", "")).strip()) >= 6
-                                )
-                                if has_any:
-                                    _log(f"  - <font color='#00ff41'><b>[BLOCK PRESERVED]</b></font> {b_name} populated @ {hx_t}")
+                            handled_any_hp_var = False
+                            for tv in target_vars:
+                                t_off = tv["val_off"]
+                                t_dsz = tv["data_size"]
+                                hx_t = f"<a href='hexjump:///0x{t_off:X}' style='color:#00f3ff;text-decoration:underline;'>0x{t_off:X}</a>"
+                                cur_payload = bytes(data[t_off : t_off + t_dsz])
+                                write_p = donor_payload[:t_dsz] + (b"\x00" * max(0, t_dsz - len(donor_payload)))
+                                if cur_payload == write_p:
+                                    _log(f"  - <font color='#00ff41'><b>[BLOCK PRESERVED]</b></font> {b_name} ({hp_vname}) already identical @ {hx_t}")
                                     block_preserved += 1
+                                    handled_any_hp_var = True
                                     continue
+                                is_t_wiped = all(b in (0x00, 0xFF) for b in cur_payload)
+                                if is_t_wiped or b_name == "HP_BUILD_ID":
+                                    data[t_off : t_off + t_dsz] = write_p
+                                    _log(f"  - <font color='#ffd600'><b>[BLOCK RESTORED]</b></font> {b_name} ({hp_vname} payload) updated @ {hx_t}")
+                                    block_injected += 1
+                                    handled_any_hp_var = True
+                                    continue
+                                else:
+                                    has_any = any(
+                                        (str(fv.get("value", "")).strip().encode("utf-16le") in cur_payload)
+                                        for _, fv in fields.items() if len(str(fv.get("value", "")).strip()) >= 6
+                                    )
+                                    if has_any:
+                                        _log(f"  - <font color='#00ff41'><b>[BLOCK PRESERVED]</b></font> {b_name} populated @ {hx_t}")
+                                        block_preserved += 1
+                                        handled_any_hp_var = True
+                                        continue
+                            if handled_any_hp_var:
+                                continue
 
                 # Dell DVAR auto-alignment
                 if b_name == "DELL_DVAR":
@@ -499,32 +790,9 @@ class DMIInjector:
             explicit_enc = finfo.get("encoding", None)
 
             # Resolve expected target offset
-            target_off = None
-            target_end = None
-
-            if rel_str and reg_name and regions_map:
-                for r_n, r_i in regions_map.items():
-                    if r_n.upper() == reg_name.upper():
-                        try:
-                            rel_int = int(rel_str, 16) if str(rel_str).lower().startswith("0x") else int(rel_str)
-                            target_off = r_i['offset'] + rel_int
-                            if end_str and off_str:
-                                s_orig = int(off_str, 16) if str(off_str).lower().startswith("0x") else int(off_str)
-                                e_orig = int(end_str, 16) if str(end_str).lower().startswith("0x") else int(end_str)
-                                target_end = target_off + (e_orig - s_orig)
-                            break
-                        except Exception:
-                            pass
-
-            if target_off is None and off_str and str(off_str).strip() not in ("N/A", "UNKNOWN", "None", ""):
-                try:
-                    s = str(off_str).strip()
-                    target_off = int(s, 16) if s.lower().startswith("0x") else int(s)
-                    if end_str and str(end_str).strip() not in ("N/A", "UNKNOWN", "None", ""):
-                        es = str(end_str).strip()
-                        target_end = int(es, 16) if es.lower().startswith("0x") else int(es)
-                except Exception:
-                    pass
+            target_off, target_end = DMIInjector._resolve_offset(
+                off_str, end_str, rel_str, reg_name, regions_map
+            )
 
             # ── DEDICATED HANDLER: MAC ADDRESS (GbE + NVRAM + Checksum) ──────────
             if field_name == "MAC Address":
@@ -563,7 +831,7 @@ class DMIInjector:
                 explicit_enc=explicit_enc, end_off=target_end
             )
 
-            # If field is already present in target BIOS -> PRESERVE IT UNTOUCHED!
+            # If primary field is already present in target BIOS -> preserve primary, STILL sync mirrors/shifted slots!
             if status in ("ALREADY_PRESENT_OFFSET", "ALREADY_PRESENT_GLOBAL"):
                 hx = f"<a href='hexjump:///0x{found_off:X}' style='color:#00ff41;text-decoration:underline;'>0x{found_off:X}</a>"
                 _log(
@@ -573,104 +841,75 @@ class DMIInjector:
                 preserved_count += 1
                 if found_off is not None:
                     written_offsets.add(found_off)
-                continue
-
-            # Field is MISSING or TARGET IS BLANK/DIFFERENT -> Selectively inject it!
-            ok = False
-
-            # Strategy 1: Profile offset (with region-relative recalculation)
-            if target_off is not None:
-                lbl = f"profile relative({reg_name})" if rel_str and regions_map else "profile offset"
-                ok = DMIInjector._write_at(
-                    data, target_off, val_str, field_name,
-                    end_off=target_end, explicit_enc=explicit_enc,
-                    label=lbl, log_cb=log_cb
-                )
-                if ok:
-                    written_offsets.add(target_off)
-
-            # Strategy 2: search binary for slot / placeholder / MSDM / PPID
-            if not ok:
-                ok = DMIInjector._search_and_write(data, val_str, field_name, log_cb)
-
-            # Strategy 3: SMBIOS anchor
-            if not ok:
-                ok = DMIInjector._smbios_inject(data, field_name, val_str, log_cb)
-
-            if ok:
-                injected_count += 1
             else:
-                is_companion = (str(off_str).strip().lower() in ("companion", "n/a (companion)") or
-                                "companion" in str(explicit_enc or "").lower())
-                if is_companion:
-                    _log(
-                        f"  - <font color='#38bdf8'><b>[INFO - DELL FACTORY STOCK]</b></font> "
-                        f"{field_name} = '{val_str}': Target is a clean/virgin BIOS (no pre-existing slot to overwrite). "
-                        f"Flash this BIOS to the chip, and on first boot the Dell screen will prompt to enter '{val_str}'."
+                # Field is MISSING or TARGET IS BLANK/DIFFERENT -> Selectively inject it!
+                ok = False
+
+                # Strategy 1: Profile offset (guarded against shifted binary/EFI header/$VSS free-tail corruption)
+                if target_off is not None and DMIInjector._is_safe_string_slot(
+                    data, target_off, val_str, explicit_enc=explicit_enc, end_off=target_end,
+                    has_native_slot=bool(target_native_slots.get(field_name))
+                ):
+                    lbl = f"profile relative({reg_name})" if rel_str and regions_map else "profile offset"
+                    ok = DMIInjector._write_at(
+                        data, target_off, val_str, field_name,
+                        end_off=target_end, explicit_enc=explicit_enc,
+                        label=lbl, log_cb=log_cb
                     )
+                    if ok:
+                        written_offsets.add(target_off)
+
+                # Strategy 2: search binary for slot / placeholder / MSDM / PPID
+                if not ok:
+                    ok = DMIInjector._search_and_write(data, val_str, field_name, log_cb)
+
+                # Strategy 3: SMBIOS anchor
+                if not ok:
+                    ok = DMIInjector._smbios_inject(data, field_name, val_str, log_cb)
+
+                if ok:
+                    injected_count += 1
                 else:
-                    _log(
-                        f"  - <font color='#ff4444'><b>[SKIPPED]</b></font> "
-                        f"{field_name} = '{val_str}': could not locate slot in target binary."
-                    )
-                skipped_count += 1
+                    # Native shifted slots may still rescue this field cleanly below
+                    has_native = bool(target_native_slots.get(field_name))
+                    if not has_native:
+                        is_companion = (str(off_str).strip().lower() in ("companion", "n/a (companion)") or
+                                        "companion" in str(explicit_enc or "").lower())
+                        if is_companion:
+                            _log(
+                                f"  - <font color='#38bdf8'><b>[INFO - DELL FACTORY STOCK]</b></font> "
+                                f"{field_name} = '{val_str}': Target is a clean/virgin BIOS (no pre-existing slot to overwrite). "
+                                f"Flash this BIOS to the chip, and on first boot the Dell screen will prompt to enter '{val_str}'."
+                            )
+                        else:
+                            _log(
+                                f"  - <font color='#ff4444'><b>[SKIPPED]</b></font> "
+                                f"{field_name} = '{val_str}': could not locate slot in target binary."
+                            )
+                        skipped_count += 1
 
-            # ─── Synchronize secondary / mirror occurrences ───
-            if all_occurrences and field_name in all_occurrences:
-                for occ in all_occurrences[field_name]:
-                    occ_off_str = occ.get("offset", "")
-                    occ_type = occ.get("type", "secondary")
-                    occ_val = occ.get("value", val_str)
-                    occ_enc = occ.get("encoding", None)
-                    occ_reg = occ.get("location", "")
-                    occ_rel = occ.get("relative_offset", "")
-
-                    write_val = occ_val if occ_type == "board" else val_str
-                    if not write_val or str(write_val).strip() in ("", "N/A", "None", "Unknown"):
-                        continue
-
-                    target_occ_off = None
-                    if occ_rel and occ_reg and regions_map:
-                        for r_n, r_i in regions_map.items():
-                            if r_n.upper() == occ_reg.upper():
-                                try:
-                                    r_int = int(occ_rel, 16) if str(occ_rel).lower().startswith("0x") else int(occ_rel)
-                                    target_occ_off = r_i['offset'] + r_int
-                                    break
-                                except Exception:
-                                    pass
-
-                    if target_occ_off is None and occ_off_str and str(occ_off_str).strip() not in ("N/A", "UNKNOWN", "None", ""):
-                        try:
-                            s = str(occ_off_str).strip()
-                            target_occ_off = int(s, 16) if s.lower().startswith("0x") else int(s)
-                        except Exception:
-                            pass
-
-                    if target_occ_off is not None and target_occ_off not in written_offsets:
-                        lbl_occ = f"mirror occurrence ({occ_reg})" if occ_type != "board" else f"board SKU ({occ_reg})"
-                        # Pre-check mirror slot
-                        m_status, _, m_found = DMIInjector.check_field_presence(
-                            data, f"{field_name} ({occ_type})", write_val,
-                            target_off=target_occ_off, explicit_enc=occ_enc
-                        )
-                        if m_status in ("ALREADY_PRESENT_OFFSET", "ALREADY_PRESENT_GLOBAL"):
-                            preserved_count += 1
-                            written_offsets.add(target_occ_off)
-                            continue
-
-                        occ_ok = DMIInjector._write_at(
-                            data, target_occ_off, write_val, f"{field_name} ({occ_type})",
-                            explicit_enc=occ_enc, label=lbl_occ, log_cb=log_cb
-                        )
-                        if occ_ok:
-                            written_offsets.add(target_occ_off)
-                            injected_count += 1
+            # ─── Synchronize ALL native shifted slots + saved mirrors + donor mirrors ───
+            m_inj, m_pres = DMIInjector._sync_mirror_occurrences(
+                data=data,
+                field_name=field_name,
+                write_val=val_str,
+                all_occ_list=(all_occurrences.get(field_name, []) if all_occurrences else []),
+                target_slots_list=target_native_slots.get(field_name, []),
+                donor_old_vals=donor_vals_by_field.get(field_name, set()),
+                regions_map=regions_map,
+                written_offsets=written_offsets,
+                explicit_enc=explicit_enc,
+                log_cb=log_cb,
+            )
+            injected_count += m_inj
+            preserved_count += m_pres
 
         # ─── Synchronize extra fields in all_occurrences ───
         if all_occurrences:
             for extra_key, occ_list in all_occurrences.items():
                 if extra_key in fields:
+                    continue
+                if extra_key == "Platform":
                     continue
                 for occ in occ_list:
                     occ_off_str = occ.get("offset", "")
@@ -683,23 +922,9 @@ class DMIInjector:
                     if not occ_val or str(occ_val).strip() in ("", "N/A", "None", "Unknown"):
                         continue
 
-                    target_occ_off = None
-                    if occ_rel and occ_reg and regions_map:
-                        for r_n, r_i in regions_map.items():
-                            if r_n.upper() == occ_reg.upper():
-                                try:
-                                    r_int = int(occ_rel, 16) if str(occ_rel).lower().startswith("0x") else int(occ_rel)
-                                    target_occ_off = r_i['offset'] + r_int
-                                    break
-                                except Exception:
-                                    pass
-
-                    if target_occ_off is None and occ_off_str and str(occ_off_str).strip() not in ("N/A", "UNKNOWN", "None", ""):
-                        try:
-                            s = str(occ_off_str).strip()
-                            target_occ_off = int(s, 16) if s.lower().startswith("0x") else int(s)
-                        except Exception:
-                            pass
+                    target_occ_off, _ = DMIInjector._resolve_offset(
+                        occ_off_str, "", occ_rel, occ_reg, regions_map
+                    )
 
                     if target_occ_off is not None and target_occ_off not in written_offsets:
                         lbl_occ = f"extra DMI ({occ_reg})"
@@ -707,9 +932,11 @@ class DMIInjector:
                             data, extra_key, occ_val,
                             target_off=target_occ_off, explicit_enc=occ_enc
                         )
-                        if m_status in ("ALREADY_PRESENT_OFFSET", "ALREADY_PRESENT_GLOBAL"):
+                        if m_status == "ALREADY_PRESENT_OFFSET":
                             preserved_count += 1
                             written_offsets.add(target_occ_off)
+                            continue
+                        if not DMIInjector._is_safe_string_slot(data, target_occ_off, occ_val, occ_enc):
                             continue
 
                         occ_ok = DMIInjector._write_at(

@@ -221,58 +221,115 @@ class R1ExtractorCore:
             "total_files": total_files
         }
 
+    @classmethod
+    def _unpack_phoenix_sct(cls, input_file: str, output_dir: str, log: Callable[[str], None]) -> bool:
+        """Unpack Phoenix SecureCore Technology ($PACK) BIOS executables (common on Lenovo/Acer)."""
+        import lzma
+
+        try:
+            with open(input_file, "rb") as f:
+                data = f.read()
+        except Exception:
+            return False
+
+        sct_pat = re.compile(rb"\x24\x50\x41\x43\x4B\x00{3}..\x00{2}.\x00{3}", re.DOTALL)
+        m = sct_pat.search(data)
+        if not m:
+            return False
+
+        hdr_off = m.start()
+        if hdr_off + 16 > len(data):
+            return False
+
+        tag, hdr_size, count = struct.unpack_from("<8sII", data, hdr_off)
+        dummy_len = 0x200
+        mod_size = 0x110  # 256B Name + Offset(4) + Size(4) + Compressed(4) + Reserved(4)
+        expected_size = 16 + dummy_len + count * mod_size
+        if count == 0 or hdr_size != expected_size or hdr_off + hdr_size > len(data):
+            return False
+
+        log(f"[TIER 1] Matched vendor format: Phoenix SecureCore Technology ($PACK, {count} entries)")
+        table_start = hdr_off + 16 + dummy_len
+        sct_dir = os.path.join(output_dir, "phoenix_sct_extracted")
+        os.makedirs(sct_dir, exist_ok=True)
+        extracted = 0
+
+        for i in range(count):
+            entry_off = table_start + i * mod_size
+            raw_name, mod_off, mod_len, compressed, _ = struct.unpack_from("<256sIIII", data, entry_off)
+            if mod_off + mod_len > len(data) or mod_len == 0:
+                continue
+            mod_bytes = data[mod_off : mod_off + mod_len]
+            if compressed:
+                try:
+                    mod_bytes = lzma.LZMADecompressor().decompress(mod_bytes)
+                except Exception as e:
+                    log(f"  [PHOENIX-SCT] LZMA decompress warning on entry {i}: {e}")
+                    continue
+
+            name_str = raw_name.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+            safe_name = os.path.basename(re.sub(r'[\\/*?:"<>|]', "_", name_str)) or f"sct_entry_{i}.bin"
+            out_path = os.path.join(sct_dir, safe_name)
+            with open(out_path, "wb") as wf:
+                wf.write(mod_bytes)
+            extracted += 1
+            log(f"  [PHOENIX-SCT] Extracted: {safe_name} ({len(mod_bytes):,} bytes)")
+
+        return extracted > 0
+
     # -----------------------------------------------------------------
     # TIER 1 Implementation
     # -----------------------------------------------------------------
     @classmethod
     def _try_tier1_vendor_extract(cls, input_file: str, output_dir: str, log: Callable[[str], None]) -> Tuple[bool, str]:
-        if not HAS_BIOSUTILITIES:
-            log("[TIER 1] biosutilities library not loaded.")
-            return False, ""
+        if HAS_BIOSUTILITIES:
+            utilities = [
+                DellPfsExtract, InsydeIfdExtract, AmiPfatExtract, AmiUcpExtract,
+                PhoenixTdkExtract, AppleEfiPkgExtract, AppleEfiPbzxExtract,
+                AppleEfiIm4pSplit, AppleEfiIdentify, FujitsuSfxExtract,
+                FujitsuUpcExtract, PanasonicBiosExtract, ToshibaComExtract,
+                VaioPackageExtract, PortwellEfiExtract, AwardBiosExtract
+            ]
 
-        utilities = [
-            DellPfsExtract, InsydeIfdExtract, AmiPfatExtract, AmiUcpExtract,
-            PhoenixTdkExtract, AppleEfiPkgExtract, AppleEfiPbzxExtract,
-            AppleEfiIm4pSplit, AppleEfiIdentify, FujitsuSfxExtract,
-            FujitsuUpcExtract, PanasonicBiosExtract, ToshibaComExtract,
-            VaioPackageExtract, PortwellEfiExtract, AwardBiosExtract
-        ]
-
-        class LogCaptureStream(io.TextIOBase):
-            def __init__(self, target_log):
-                super().__init__()
-                self.target_log = target_log
-                self._in_write = False
-
-            def write(self, s):
-                if self._in_write:
-                    return len(s)
-                self._in_write = True
-                try:
-                    st = s.strip()
-                    if st and self.target_log:
-                        self.target_log(f"  [VENDOR] {st}")
-                finally:
+            class LogCaptureStream(io.TextIOBase):
+                def __init__(self, target_log):
+                    super().__init__()
+                    self.target_log = target_log
                     self._in_write = False
-                return len(s)
 
-        for util_cls in utilities:
-            try:
-                util = util_cls(input_object=input_file, extract_path=output_dir, padding=0)
-                if not util.check_format():
+                def write(self, s):
+                    if self._in_write:
+                        return len(s)
+                    self._in_write = True
+                    try:
+                        st = s.strip()
+                        if st and self.target_log:
+                            self.target_log(f"  [VENDOR] {st}")
+                    finally:
+                        self._in_write = False
+                    return len(s)
+
+            for util_cls in utilities:
+                try:
+                    util = util_cls(input_object=input_file, extract_path=output_dir, padding=0)
+                    if not util.check_format():
+                        continue
+
+                    fmt_title = getattr(util, 'TITLE', util_cls.__name__)
+                    log(f"[TIER 1] Matched vendor format: {fmt_title}")
+
+                    with contextlib.redirect_stdout(LogCaptureStream(log)):
+                        success = util.parse_format()
+
+                    if success:
+                        return True, fmt_title
+                except Exception:
                     continue
+        else:
+            log("[TIER 1] biosutilities library not loaded.")
 
-                fmt_title = getattr(util, 'TITLE', util_cls.__name__)
-                log(f"[TIER 1] Matched vendor format: {fmt_title}")
-
-                with contextlib.redirect_stdout(LogCaptureStream(log)):
-                    success = util.parse_format()
-
-                if success:
-                    return True, fmt_title
-            except Exception as e:
-                # Utility crashed or format mismatch, continue to next
-                continue
+        if cls._unpack_phoenix_sct(input_file, output_dir, log):
+            return True, "Phoenix SCT ($PACK) Extractor"
 
         return False, ""
 
@@ -306,11 +363,199 @@ class R1ExtractorCore:
         return False, ""
 
     # -----------------------------------------------------------------
+    # Pure-Python Inno Setup 5.x/6.x LZMA2/LZMA1/Zlib Unpacker
+    # -----------------------------------------------------------------
+    @classmethod
+    def _unpack_inno_python(cls, input_file: str, inno_dir: str, log: Callable[[str], None]) -> bool:
+        """Unpack Inno Setup 5.x/6.x (Unicode) installers unsupported by older innoextract."""
+        import lzma
+        import zlib
+
+        try:
+            with open(input_file, "rb") as f:
+                exe = f.read()
+        except Exception:
+            return False
+
+        # Locate PE overlay where Inno Setup appends data/Setup0
+        overlay_off = 0
+        try:
+            if exe[:2] == b"MZ" and len(exe) > 0x40:
+                pe_off = struct.unpack_from("<I", exe, 0x3C)[0]
+                if pe_off + 24 < len(exe) and exe[pe_off : pe_off + 4] == b"PE\x00\x00":
+                    num_sec = struct.unpack_from("<H", exe, pe_off + 6)[0]
+                    opt_sz = struct.unpack_from("<H", exe, pe_off + 20)[0]
+                    sec_off = pe_off + 24 + opt_sz
+                    max_end = 0
+                    for i in range(num_sec):
+                        if sec_off + i * 40 + 24 <= len(exe):
+                            s_raw, s_ptr = struct.unpack_from("<II", exe, sec_off + i * 40 + 16)
+                            if s_raw and s_ptr + s_raw > max_end:
+                                max_end = s_ptr + s_raw
+                    if 0 < max_end < len(exe):
+                        overlay_off = max_end
+        except Exception:
+            overlay_off = 0
+
+        sig_idx = exe.find(b"Inno Setup Setup Data (", overlay_off)
+        if sig_idx == -1:
+            sig_idx = exe.find(b"Inno Setup Setup Data (")
+        if sig_idx == -1 or sig_idx + 64 >= len(exe):
+            return False
+
+        def _decode_lzma1_raw(raw_bytes: bytes) -> Optional[bytes]:
+            if len(raw_bytes) < 6:
+                return None
+            prop_b = raw_bytes[0]
+            if prop_b >= 225:
+                return None
+            pb = prop_b // 45
+            rem = prop_b % 45
+            lp = rem // 9
+            lc = rem % 9
+            dict_sz = struct.unpack_from("<I", raw_bytes, 1)[0]
+            try:
+                dec = lzma.LZMADecompressor(
+                    lzma.FORMAT_RAW,
+                    filters=[{"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": dict_sz}],
+                )
+                return dec.decompress(raw_bytes[5:])
+            except Exception:
+                return None
+
+        def _decode_inno_stream(stream_bytes: bytes) -> Optional[bytes]:
+            if not stream_bytes:
+                return None
+            p0 = stream_bytes[0]
+            # LZMA2 (1-byte dict prop 0..40 + chunk control byte)
+            if p0 <= 40 and len(stream_bytes) > 2 and (stream_bytes[1] in (1, 2) or stream_bytes[1] >= 0x80):
+                dict_sz = 0xFFFFFFFF if p0 == 40 else ((2 | (p0 & 1)) << (p0 // 2 + 11))
+                try:
+                    dec = lzma.LZMADecompressor(
+                        lzma.FORMAT_RAW,
+                        filters=[{"id": lzma.FILTER_LZMA2, "dict_size": dict_sz}],
+                    )
+                    return dec.decompress(stream_bytes[1:])
+                except Exception:
+                    pass
+            out_lz1 = _decode_lzma1_raw(stream_bytes)
+            if out_lz1 is not None:
+                return out_lz1
+            try:
+                return zlib.decompress(stream_bytes)
+            except Exception:
+                return None
+
+        def _read_setup_block(buf: bytes, off: int):
+            if off + 9 > len(buf):
+                return None, off
+            _, stored_sz, compressed = struct.unpack_from("<IIB", buf, off)
+            chunk = buf[off + 9 : off + 9 + stored_sz]
+            next_p = off + 9 + stored_sz
+            if not compressed:
+                return chunk, next_p
+            raw = bytearray()
+            p0 = 0
+            while p0 + 4 < len(chunk):
+                blk = chunk[p0 + 4 : p0 + 4 + 4096]
+                raw.extend(blk)
+                p0 += 4 + len(blk)
+            raw_b = bytes(raw)
+            dec_b = _decode_lzma1_raw(raw_b)
+            if dec_b is None:
+                try:
+                    dec_b = zlib.decompress(raw_b)
+                except Exception:
+                    dec_b = None
+            return dec_b, next_p
+
+        setup0, next_off = _read_setup_block(exe, sig_idx + 64)
+        setup1, _ = _read_setup_block(exe, next_off)
+        if not setup0 or not setup1:
+            return False
+
+        # Parse FileLocationEntries (74B in Inno 6.x Unicode, 66B/58B fallback)
+        stride = 74 if len(setup1) % 74 == 0 else (66 if len(setup1) % 66 == 0 else 0)
+        if stride == 0:
+            return False
+
+        entries = []
+        for i in range(len(setup1) // stride):
+            e = setup1[i * stride : (i + 1) * stride]
+            _, _, start_off, chunk_sub, orig_sz, chunk_csz = struct.unpack_from("<IIIQQQ", e, 0)
+            entries.append((start_off, chunk_sub, orig_sz, chunk_csz))
+        if not entries:
+            return False
+
+        # Locate zlb\x1a data chunk stream in overlay before Setup0
+        zlb_off = exe.find(b"zlb\x1a", overlay_off, sig_idx)
+        if zlb_off == -1:
+            zlb_off = exe.find(b"zlb\x1a", 0, sig_idx)
+        if zlb_off == -1:
+            return False
+
+        # Collect ordered destination paths from setup0 (e.g. {app}\WinKabylake_m.fd)
+        raw_paths = []
+        seen_paths = set()
+        for m in re.finditer(rb"\{\x00(?:[A-Za-z_]\x00){2,16}\}\x00\\\x00(?:[^\x00]\x00)+", setup0):
+            s = m.group(0).decode("utf-16le", "ignore").strip()
+            if s and s not in seen_paths:
+                seen_paths.add(s)
+                raw_paths.append(s)
+        if not raw_paths:
+            for m in re.finditer(rb"\{[A-Za-z_]{2,16}\}\\[^\x00\r\n]+", setup0):
+                s = m.group(0).decode("utf-8", "ignore").strip()
+                if s and s not in seen_paths:
+                    seen_paths.add(s)
+                    raw_paths.append(s)
+
+        os.makedirs(inno_dir, exist_ok=True)
+        chunk_cache = {}
+        extracted_count = 0
+
+        for idx, (start_off, chunk_sub, orig_sz, _) in enumerate(entries):
+            if start_off not in chunk_cache:
+                base_off = zlb_off + start_off
+                if base_off >= sig_idx:
+                    continue
+                stream_off = base_off + 4 if exe[base_off : base_off + 4] == b"zlb\x1a" else base_off
+                dec_chunk = _decode_inno_stream(exe[stream_off:sig_idx])
+                if dec_chunk is None:
+                    continue
+                chunk_cache[start_off] = dec_chunk
+
+            dec_buf = chunk_cache[start_off]
+            if chunk_sub + orig_sz > len(dec_buf):
+                continue
+            payload = dec_buf[chunk_sub : chunk_sub + orig_sz]
+
+            rel_name = None
+            if idx < len(raw_paths):
+                rel_name = re.sub(r"^\{[^}]+\}[\\/]*", "", raw_paths[idx]).strip("\\/")
+            if not rel_name:
+                rel_name = f"inno_payload_{idx}.bin"
+            # Sanitize against path traversal
+            safe_parts = [p for p in re.split(r"[\\/]+", rel_name) if p and p not in (".", "..")]
+            if not safe_parts:
+                safe_parts = [f"inno_payload_{idx}.bin"]
+            out_path = os.path.join(inno_dir, *safe_parts)
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            with open(out_path, "wb") as wf:
+                wf.write(payload)
+            extracted_count += 1
+
+        if extracted_count > 0:
+            sig_ver = exe[sig_idx : sig_idx + 64].split(b"\x00")[0].decode("ascii", "ignore")
+            log(f"  [INNO-PY] Native Python unpacker extracted {extracted_count} file(s) from {sig_ver}!")
+            return True
+        return False
+
+    # -----------------------------------------------------------------
     # TIER 3 Implementation (Installer & Container Decompression)
     # -----------------------------------------------------------------
     @classmethod
     def _try_tier3_installer_unpack(cls, input_file: str, output_dir: str, log: Callable[[str], None]) -> Tuple[bool, str]:
-        # 1. Try InnoExtract (Modern Inno Setup 5.x / 6.x - Lenovo, Acer, HP frequent)
+        # 1. Try InnoExtract (Inno Setup 1.2 - 5.6)
         innoextract = cls.get_innoextract_path()
         if innoextract:
             try:
@@ -339,6 +584,14 @@ class R1ExtractorCore:
                     return True, "Inno Setup Extractor (InnoUnp)"
             except Exception:
                 pass
+
+        # 2b. Native Python Inno Setup 5.x/6.x (LZMA2/LZMA1) Unpacker
+        try:
+            inno_dir = os.path.join(output_dir, "inno_extracted")
+            if cls._unpack_inno_python(input_file, inno_dir, log):
+                return True, "Native Python Inno Setup 6.x Unpacker"
+        except Exception as e:
+            log(f"  [INNO-PY] Debug: {e}")
 
         # 3. Try 7-Zip (Comprehensive container unpacker)
         p7z = cls.get_7z_path()

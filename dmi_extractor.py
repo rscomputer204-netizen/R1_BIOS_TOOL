@@ -1136,46 +1136,69 @@ class DMIExtractor:
             if "AllOccurrences" not in results:
                 results["AllOccurrences"] = {}
 
-            for field_name in ["System Model", "Serial Number", "UUID", "Product Number", "Board Model"]:
+            occ_fields = [
+                "System Model", "Serial Number", "UUID", "Product Number", "Board Model",
+                "System Board CT", "Build ID", "Feature Byte", "SKU Number", "MTM",
+                "Barcode", "Board Serial", "Board Product", "Asset Tag", "SNID",
+                "Windows OEM Key", "Board ID",
+            ]
+            for field_name in occ_fields:
                 val = results["Details"].get(field_name)
-                if val and isinstance(val, str) and len(val.strip()) >= 4:
-                    if field_name not in results["AllOccurrences"]:
-                        results["AllOccurrences"][field_name] = []
-                    
-                    seen_offs = set()
-                    for o in results["AllOccurrences"][field_name]:
-                        try:
-                            seen_offs.add(int(str(o.get("offset", "0")), 16) if str(o.get("offset", "")).startswith("0x") else int(o.get("offset", 0)))
-                        except: pass
+                if not val or not isinstance(val, str):
+                    continue
+                val_clean = val.strip()
+                if len(val_clean) < 4:
+                    continue
 
-                    p_off_str = results["Offsets"].get(field_name, "")
-                    p_off = int(p_off_str, 16) if p_off_str and p_off_str.startswith("0x") else None
-                    
-                    val_clean = val.strip()
-                    for enc in ['utf-16-le', 'ascii']:
-                        try:
-                            b_target = val_clean.encode(enc)
-                            enc_label = "UTF-16LE" if enc == 'utf-16-le' else "ASCII"
-                            pos = 0
-                            while True:
-                                idx = content.find(b_target, pos)
-                                if idx == -1: break
-                                if idx not in seen_offs:
-                                    seen_offs.add(idx)
-                                    is_primary = (p_off is not None and idx == p_off)
-                                    role = f"Primary {field_name}" if is_primary else f"Secondary {field_name} (Mirror)"
-                                    results["AllOccurrences"][field_name].append({
-                                        "value": val_clean,
-                                        "offset": f"0x{idx:X}",
-                                        "end_offset": f"0x{idx + len(b_target):X}",
-                                        "length": len(b_target),
-                                        "encoding": enc_label,
-                                        "role": role,
-                                        "is_primary": is_primary
-                                    })
-                                pos = idx + 1
-                        except:
-                            pass
+                if field_name not in results["AllOccurrences"]:
+                    results["AllOccurrences"][field_name] = []
+
+                seen_offs = set()
+                for o in results["AllOccurrences"][field_name]:
+                    try:
+                        seen_offs.add(int(str(o.get("offset", "0")), 16) if str(o.get("offset", "")).startswith("0x") else int(o.get("offset", 0)))
+                    except Exception:
+                        pass
+
+                p_off_str = results["Offsets"].get(field_name, "")
+                p_off = int(p_off_str, 16) if p_off_str and str(p_off_str).startswith("0x") else None
+
+                # Short 4-5 char fields (e.g. Board ID '8549') require null/delimiter boundaries to prevent random binary false hits
+                is_short = len(val_clean) <= 5
+                for enc in ['utf-16-le', 'ascii']:
+                    try:
+                        b_target = val_clean.encode(enc)
+                        enc_label = "UTF-16LE" if enc == 'utf-16-le' else "ASCII"
+                        pos = 0
+                        while True:
+                            idx = content.find(b_target, pos)
+                            if idx == -1:
+                                break
+                            pos = idx + 1
+                            if is_short:
+                                if enc == 'utf-16-le':
+                                    prev_ok = idx >= 2 and content[idx - 2 : idx] in (b"\x00\x00", b"\xff\xff", b":\x00", b"=\x00")
+                                    next_ok = idx + len(b_target) + 2 <= len(content) and content[idx + len(b_target) : idx + len(b_target) + 2] == b"\x00\x00"
+                                else:
+                                    prev_ok = idx >= 1 and content[idx - 1 : idx] in (b"\x00", b":", b"=", b" ", b"#")
+                                    next_ok = idx + len(b_target) < len(content) and content[idx + len(b_target) : idx + len(b_target) + 1] in (b"\x00", b" ", b"\r", b"\n", b";")
+                                if not (prev_ok and next_ok):
+                                    continue
+                            if idx not in seen_offs:
+                                seen_offs.add(idx)
+                                is_primary = (p_off is not None and idx == p_off)
+                                role = f"Primary {field_name}" if is_primary else f"Secondary {field_name} (Mirror)"
+                                results["AllOccurrences"][field_name].append({
+                                    "value": val_clean,
+                                    "offset": f"0x{idx:X}",
+                                    "end_offset": f"0x{idx + len(b_target):X}",
+                                    "length": len(b_target),
+                                    "encoding": enc_label,
+                                    "role": role,
+                                    "is_primary": is_primary
+                                })
+                    except Exception:
+                        pass
 
             # Identify Regions and Relative Offsets for each Offset and AllOccurrences
             if regions:

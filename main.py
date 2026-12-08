@@ -16,6 +16,16 @@ else:
 if _app_root not in sys.path:
     sys.path.insert(0, _app_root)
 
+# Ensure disk .py overrides take precedence over PyInstaller FrozenImporter when frozen
+if getattr(sys, 'frozen', False):
+    import importlib.machinery as _im
+    _meipass = getattr(sys, '_MEIPASS', None)
+    if _meipass and _meipass not in sys.path:
+        sys.path.insert(1, _meipass)
+    if _im.PathFinder in sys.meta_path:
+        sys.meta_path.remove(_im.PathFinder)
+        sys.meta_path.insert(0, _im.PathFinder)
+
 # If running frozen and disk main.py exists and not yet re-routed, execute from disk!
 if getattr(sys, 'frozen', False) and not os.environ.get("_R1_RUNNING_DISK_MAIN"):
     _disk_main = os.path.join(_app_root, "main.py")
@@ -37,10 +47,11 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QAbstractItemView, QInputDialog, QTextBrowser,
                              QTableWidget, QTableWidgetItem, QRadioButton,
                              QListWidget, QListWidgetItem, QFormLayout, QGroupBox,
-                             QStackedWidget, QStyledItemDelegate)
+                             QStackedWidget, QStyledItemDelegate, QSizePolicy)
 from PySide6.QtCore import (Qt, QSize, QMetaObject, Q_ARG, Slot, QTimer, 
                             QAbstractTableModel, QModelIndex, Signal, Property, 
-                            QPropertyAnimation, QRect, QRectF, QEasingCurve, QUrl)
+                            QPropertyAnimation, QRect, QRectF, QEasingCurve, QUrl,
+                            QObject, QEvent)
 from PySide6.QtGui import (QFont, QColor, QPalette, QIcon, QShortcut, 
                            QKeySequence, QAction, QPainter, QPen, QBrush, QPainterPath, QPixmap)
 import threading
@@ -4856,6 +4867,43 @@ class DmiSerialLabel(QLabel):
             )
 
 
+class _DmiWheelFilter(QObject):
+    """Ensure mouse-wheel and trackpad scroll events over any DMI label scroll the DMI QScrollArea."""
+
+    def __init__(self, scroll_area):
+        super().__init__(scroll_area)
+        self._scroll_area = scroll_area
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel and self._scroll_area is not None:
+            vbar = self._scroll_area.verticalScrollBar()
+            hbar = self._scroll_area.horizontalScrollBar()
+            pix = event.pixelDelta()
+            ang = event.angleDelta()
+
+            dy = pix.y() if not pix.isNull() else int(ang.y() / 120.0 * 32)
+            dx = pix.x() if not pix.isNull() else int(ang.x() / 120.0 * 32)
+
+            shift_down = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            if shift_down and hbar and hbar.maximum() > 0:
+                delta = dx if dx != 0 else dy
+                if delta != 0:
+                    hbar.setValue(hbar.value() - delta)
+                    event.accept()
+                    return True
+
+            if dy != 0 and vbar and vbar.maximum() > 0:
+                vbar.setValue(vbar.value() - dy)
+                event.accept()
+                return True
+
+            if dx != 0 and hbar and hbar.maximum() > 0:
+                hbar.setValue(hbar.value() - dx)
+                event.accept()
+                return True
+        return super().eventFilter(obj, event)
+
+
 class BiosServiceTool(QMainWindow):
     mea_output_signal = Signal(list, list)
     progress_signal = Signal(int)
@@ -4866,6 +4914,7 @@ class BiosServiceTool(QMainWindow):
     overlay_log_signal = Signal(str)
     status_text_signal = Signal(str)
     dmi_update_signal = Signal(str, str, str, str, str)  # brand, model, platform, mac, serial
+    dmi_details_signal = Signal(object)  # Full extracted/loaded DMI dict {"brand", "details", "offsets", "regions"}
     rg_exe_files_ready = Signal(object)  # Passes extracted file list to main thread
     all_rg_matches_ready = Signal(object)  # Passes multi-region match dict to main thread for dialog
     trigger_rg_save_dialog = Signal(str)  # Triggers save dialog from background thread with pre-filled name
@@ -5089,6 +5138,7 @@ class BiosServiceTool(QMainWindow):
         self.hex_data_signal.connect(self._on_hex_data_received)
         self.module_buttons_signal.connect(self.enable_module_buttons)
         self.dmi_update_signal.connect(self._on_dmi_update)
+        self.dmi_details_signal.connect(self._on_dmi_details_update)
         self.brand_tools_signal.connect(self._update_brand_tools)
         self.rg_exe_files_ready.connect(self._show_rg_exe_selection_dialog)
         self.all_rg_matches_ready.connect(self._show_all_rg_matches_dialog)
@@ -5596,47 +5646,96 @@ class BiosServiceTool(QMainWindow):
         title_label.setStyleSheet("font-weight: bold; font-family: 'Segoe UI', sans-serif; font-size: 12px; color: #4cd3e3; letter-spacing: 1px; margin-top: 6px; margin-bottom: 2px;")
         layout.addWidget(title_label)
         
-        # Group Box
-        dmi_group = QGroupBox()
-        dmi_group.setStyleSheet("""
+        # Group Box (contains dynamic scrollable form)
+        self.dmi_group = QGroupBox()
+        self.dmi_group.setStyleSheet("""
             QGroupBox {
                 border: 1px solid #283038;
                 border-radius: 8px;
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #22272b, stop:1 #191c1f);
             }
         """)
-        
-        form_layout = QFormLayout(dmi_group)
-        form_layout.setContentsMargins(12, 12, 12, 12)
-        form_layout.setSpacing(8)
-        
-        # Helper to create styled labels
-        def create_value_label():
-            lbl = QLabel("N/A")
-            lbl.setStyleSheet("color: #556270; font-family: Consolas, monospace; font-size: 11px; font-weight: bold; background: #14171a; border: 1px solid #273038; border-radius: 4px; padding: 2px 6px;")
-            lbl.setWordWrap(True)
-            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            return lbl
-        
-        def create_key_label(text):
-            lbl = QLabel(text)
-            lbl.setStyleSheet("color: #94a3b8; font-family: 'Segoe UI', sans-serif; font-size: 11px; font-weight: 600;")
-            return lbl
+        dmi_group_vbox = QVBoxLayout(self.dmi_group)
+        dmi_group_vbox.setContentsMargins(6, 6, 4, 6)
+        dmi_group_vbox.setSpacing(0)
 
-        self.dmi_lbl_brand = create_value_label()
-        self.dmi_lbl_model = create_value_label()
-        self.dmi_lbl_platform = create_value_label()
-        self.dmi_lbl_mac = create_value_label()
+        self.dmi_scroll_area = QScrollArea()
+        self.dmi_scroll_area.setWidgetResizable(True)
+        self.dmi_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.dmi_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.dmi_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.dmi_scroll_area.setStyleSheet("""
+            QScrollArea {
+                background: transparent;
+                border: none;
+            }
+            QScrollArea > QWidget > QWidget {
+                background: transparent;
+            }
+            QScrollBar:vertical {
+                background: #14171a;
+                width: 10px;
+                margin: 2px 0px 2px 2px;
+                border-radius: 5px;
+            }
+            QScrollBar::handle:vertical {
+                background: #336575;
+                min-height: 24px;
+                border-radius: 5px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #4cd3e3;
+            }
+            QScrollBar:horizontal {
+                background: #14171a;
+                height: 8px;
+                margin: 2px 2px 0px 2px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:horizontal {
+                background: #336575;
+                min-width: 24px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: #4cd3e3;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+                height: 0px;
+                width: 0px;
+            }
+        """)
+
+        self.dmi_form_container = QWidget()
+        self.dmi_form_container.setMinimumWidth(0)
+        self.dmi_form_container.setStyleSheet("background: transparent;")
+        self.dmi_form_layout = QFormLayout(self.dmi_form_container)
+        self.dmi_form_layout.setContentsMargins(6, 6, 6, 6)
+        self.dmi_form_layout.setSpacing(7)
+        self.dmi_form_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        # Persistent core widgets (kept alive across dynamic rebuilds so references stay valid)
+        self.dmi_lbl_brand = self._create_dmi_value_label("N/A")
+        self.dmi_lbl_model = self._create_dmi_value_label("N/A")
+        self.dmi_lbl_platform = self._create_dmi_value_label("N/A")
+        self.dmi_lbl_mac = self._create_dmi_value_label("N/A")
         self.dmi_lbl_serial = DmiSerialLabel()
+        self.dmi_lbl_serial.setMinimumWidth(0)
         self.dmi_lbl_serial.double_clicked.connect(self._on_dmi_serial_double_clicked)
-        
-        form_layout.addRow(create_key_label("Brand:"), self.dmi_lbl_brand)
-        form_layout.addRow(create_key_label("Model:"), self.dmi_lbl_model)
-        form_layout.addRow(create_key_label("Platform:"), self.dmi_lbl_platform)
-        form_layout.addRow(create_key_label("MAC Addr:"), self.dmi_lbl_mac)
-        form_layout.addRow(create_key_label("Serial No:"), self.dmi_lbl_serial)
-        
-        layout.addWidget(dmi_group)
+        self._dmi_dynamic_widgets = []
+
+        self.dmi_scroll_area.setWidget(self.dmi_form_container)
+        self._dmi_wheel_filter = _DmiWheelFilter(self.dmi_scroll_area)
+        self.dmi_scroll_area.viewport().installEventFilter(self._dmi_wheel_filter)
+        self.dmi_form_container.installEventFilter(self._dmi_wheel_filter)
+        for _core_w in (self.dmi_lbl_brand, self.dmi_lbl_model, self.dmi_lbl_platform, self.dmi_lbl_mac, self.dmi_lbl_serial):
+            _core_w.installEventFilter(self._dmi_wheel_filter)
+        dmi_group_vbox.addWidget(self.dmi_scroll_area)
+
+        self._populate_dmi_panel("N/A", default_mode=True)
+
+        layout.addWidget(self.dmi_group)
         
         # DMI Action Buttons (SAVE, LOAD, APPLY)
         dmi_btn_layout = QVBoxLayout()
@@ -5824,6 +5923,238 @@ class BiosServiceTool(QMainWindow):
         if selected == action_manage:
             self.open_profile_edit_dialog()
 
+    @staticmethod
+    def _is_valid_dmi_text(value):
+        if value is None:
+            return False
+        s = str(value).strip()
+        return bool(s) and s not in ("N/A", "Unknown", "None", "Detecting...", "?")
+
+    def _create_dmi_key_label(self, text):
+        lbl = QLabel(text)
+        lbl.setStyleSheet(
+            "color: #94a3b8; font-family: 'Segoe UI', sans-serif; "
+            "font-size: 11px; font-weight: 600;"
+        )
+        lbl.setMinimumWidth(0)
+        lbl.setMaximumWidth(108)
+        lbl.setWordWrap(True)
+        if hasattr(self, '_dmi_wheel_filter'):
+            lbl.installEventFilter(self._dmi_wheel_filter)
+        return lbl
+
+    def _create_dmi_value_label(self, value="N/A", tooltip=""):
+        lbl = QLabel("N/A")
+        lbl.setMinimumWidth(0)
+        lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        lbl.setWordWrap(True)
+        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        if tooltip:
+            lbl.setToolTip(tooltip)
+        if hasattr(self, '_dmi_wheel_filter'):
+            lbl.installEventFilter(self._dmi_wheel_filter)
+        self._set_dmi_label(lbl, value)
+        return lbl
+
+    def _clear_dmi_form_rows(self):
+        """Detach all rows from dmi_form_layout without destroying persistent core labels."""
+        if not hasattr(self, 'dmi_form_layout'):
+            return
+        core_widgets = {
+            getattr(self, 'dmi_lbl_brand', None),
+            getattr(self, 'dmi_lbl_model', None),
+            getattr(self, 'dmi_lbl_platform', None),
+            getattr(self, 'dmi_lbl_mac', None),
+            getattr(self, 'dmi_lbl_serial', None),
+        }
+        while self.dmi_form_layout.rowCount() > 0:
+            taken = self.dmi_form_layout.takeRow(0)
+            for item_attr in ('labelItem', 'fieldItem'):
+                item = getattr(taken, item_attr, None)
+                w = item.widget() if item else None
+                if w is not None:
+                    w.hide()
+                    if w not in core_widgets:
+                        w.setParent(None)
+                        w.deleteLater()
+        for w in getattr(self, '_dmi_dynamic_widgets', []):
+            try:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            except RuntimeError:
+                pass
+        self._dmi_dynamic_widgets = []
+
+    def _sync_dmi_scroll_height(self):
+        """Resize dmi_scroll_area height dynamically based on row count up to a scrollable cap."""
+        if not hasattr(self, 'dmi_scroll_area') or not hasattr(self, 'dmi_form_layout'):
+            return
+        self.dmi_form_layout.activate()
+        self.dmi_form_container.adjustSize()
+        content_h = self.dmi_form_container.sizeHint().height()
+        if content_h <= 0:
+            content_h = self.dmi_form_layout.sizeHint().height()
+        extra_h = 10 if self.dmi_scroll_area.horizontalScrollBar().isVisible() else 4
+        target_h = max(38, min(content_h + extra_h, 200))
+        self.dmi_scroll_area.setFixedHeight(target_h)
+        self.dmi_scroll_area.updateGeometry()
+        if hasattr(self, 'dmi_group'):
+            self.dmi_group.setMinimumHeight(target_h + 14)
+            self.dmi_group.setMaximumHeight(target_h + 18)
+            self.dmi_group.updateGeometry()
+
+    def _populate_dmi_panel(self, brand="N/A", details=None, offsets=None, regions=None, default_mode=False):
+        """
+        Rebuild DMI INFORMATION rows dynamically based on extracted/loaded fields.
+        - default_mode=True shows the 5 standard N/A / Detecting... placeholder rows.
+        - Otherwise shows only fields that have real values (plus extra fields like Board ID,
+          Feature Byte, Build ID, Product Number, System Board CT, UUID, etc.) inside a
+          scrollable area that shrinks for few fields and scrolls for many fields.
+        """
+        if not hasattr(self, 'dmi_form_layout'):
+            return
+
+        details = details if isinstance(details, dict) else {}
+        offsets = offsets if isinstance(offsets, dict) else {}
+        regions = regions if isinstance(regions, dict) else {}
+
+        def _pick(keys):
+            for k in keys:
+                v = details.get(k)
+                if self._is_valid_dmi_text(v):
+                    return k, str(v).strip()
+            return None, "N/A"
+
+        def _tooltip_for(key):
+            if not key:
+                return ""
+            parts = []
+            reg = regions.get(key)
+            off = offsets.get(key)
+            if reg:
+                parts.append(f"Region: {reg}")
+            if off and str(off) != "N/A":
+                parts.append(f"Offset: {off}")
+            return " | ".join(parts)
+
+        self._clear_dmi_form_rows()
+
+        if default_mode:
+            self._set_dmi_label(self.dmi_lbl_brand, brand or "N/A")
+            self._set_dmi_label(self.dmi_lbl_model, "N/A")
+            self._set_dmi_label(self.dmi_lbl_platform, "N/A")
+            self._set_dmi_label(self.dmi_lbl_mac, "N/A")
+            self._set_dmi_label(self.dmi_lbl_serial, "N/A")
+            for w in (self.dmi_lbl_brand, self.dmi_lbl_model, self.dmi_lbl_platform, self.dmi_lbl_mac, self.dmi_lbl_serial):
+                w.setToolTip("")
+                w.show()
+            for key_text, val_w in (
+                ("Brand:", self.dmi_lbl_brand),
+                ("Model:", self.dmi_lbl_model),
+                ("Platform:", self.dmi_lbl_platform),
+                ("MAC Addr:", self.dmi_lbl_mac),
+                ("Serial No:", self.dmi_lbl_serial),
+            ):
+                k_lbl = self._create_dmi_key_label(key_text)
+                k_lbl.show()
+                self._dmi_dynamic_widgets.append(k_lbl)
+                self.dmi_form_layout.addRow(k_lbl, val_w)
+            self._sync_dmi_scroll_height()
+            QTimer.singleShot(0, self._sync_dmi_scroll_height)
+            return
+
+        mod_k, mod_val = _pick(("System Model", "Product Name", "Model"))
+        plat_k, plat_val = _pick(("Platform",))
+        mac_k, mac_val = _pick(("MAC Address", "MAC Addr", "LAN MAC"))
+        ser_k, ser_val = _pick(("Serial Number", "System Serial Number", "Service Tag", "SNID"))
+
+        # Always keep persistent core label texts synced even if some rows are hidden
+        self._set_dmi_label(self.dmi_lbl_brand, brand or "N/A")
+        self._set_dmi_label(self.dmi_lbl_model, mod_val)
+        self._set_dmi_label(self.dmi_lbl_platform, plat_val)
+        self._set_dmi_label(self.dmi_lbl_mac, mac_val)
+        self._set_dmi_label(self.dmi_lbl_serial, ser_val)
+
+        rows_added = 0
+        if self._is_valid_dmi_text(brand):
+            k_lbl = self._create_dmi_key_label("Brand:")
+            k_lbl.show()
+            self.dmi_lbl_brand.setToolTip(_tooltip_for("Brand"))
+            self.dmi_lbl_brand.show()
+            self._dmi_dynamic_widgets.append(k_lbl)
+            self.dmi_form_layout.addRow(k_lbl, self.dmi_lbl_brand)
+            rows_added += 1
+
+        core_specs = (
+            ("Model:", self.dmi_lbl_model, mod_k, mod_val),
+            ("Platform:", self.dmi_lbl_platform, plat_k, plat_val),
+            ("MAC Addr:", self.dmi_lbl_mac, mac_k, mac_val),
+            ("Serial No:", self.dmi_lbl_serial, ser_k, ser_val),
+        )
+        for key_text, widget, src_k, val in core_specs:
+            if self._is_valid_dmi_text(val):
+                k_lbl = self._create_dmi_key_label(key_text)
+                k_lbl.show()
+                widget.setToolTip(_tooltip_for(src_k))
+                widget.show()
+                self._dmi_dynamic_widgets.append(k_lbl)
+                self.dmi_form_layout.addRow(k_lbl, widget)
+                rows_added += 1
+
+        # Skip keys already represented by core rows (or duplicate alias values)
+        handled_keys = {"Brand"}
+        for k_used in (mod_k, plat_k, mac_k, ser_k):
+            if k_used:
+                handled_keys.add(k_used)
+        if self._is_valid_dmi_text(mod_val):
+            for alias in ("System Model", "Product Name", "Model"):
+                if str(details.get(alias, "")).strip() == mod_val:
+                    handled_keys.add(alias)
+        if self._is_valid_dmi_text(ser_val):
+            for alias in ("Serial Number", "System Serial Number", "Service Tag", "SNID"):
+                if str(details.get(alias, "")).strip() == ser_val:
+                    handled_keys.add(alias)
+
+        priority_order = [
+            "Product Number",
+            "Board Model",
+            "Board ID",
+            "System Board CT",
+            "Feature Byte",
+            "Build ID",
+            "SKU Number",
+            "MTM",
+            "Asset Tag",
+            "Chassis Serial",
+            "UUID",
+            "Windows OEM Key",
+        ]
+        ordered_extra_keys = [k for k in priority_order if k in details and k not in handled_keys]
+        for k in details.keys():
+            if k not in handled_keys and k not in ordered_extra_keys:
+                ordered_extra_keys.append(k)
+
+        for k in ordered_extra_keys:
+            v = details.get(k)
+            if not self._is_valid_dmi_text(v):
+                continue
+            k_lbl = self._create_dmi_key_label(f"{k}:")
+            v_lbl = self._create_dmi_value_label(str(v).strip(), tooltip=_tooltip_for(k))
+            k_lbl.show()
+            v_lbl.show()
+            self._dmi_dynamic_widgets.extend([k_lbl, v_lbl])
+            self.dmi_form_layout.addRow(k_lbl, v_lbl)
+            rows_added += 1
+
+        # Fallback to standard placeholder rows if nothing valid existed
+        if rows_added == 0:
+            self._populate_dmi_panel(brand or "N/A", default_mode=True)
+            return
+
+        self._sync_dmi_scroll_height()
+        QTimer.singleShot(0, self._sync_dmi_scroll_height)
+
     def _set_dmi_label(self, lbl, value):
         """Update a DMI label: cyan+bold if real value, grey if N/A."""
         if hasattr(lbl, 'set_serial_value'):
@@ -5832,12 +6163,13 @@ class BiosServiceTool(QMainWindow):
             return
 
         if value and value not in ("N/A", "Unknown", "", "Detecting..."):
-            lbl.setText(value)
+            lbl.setText(str(value))
             lbl.setStyleSheet(
                 "color: #4cd3e3;"
                 "background-color: #172227;"
                 "border: 1px solid #1f4a56;"
                 "font-family: Consolas, monospace;"
+                "font-size: 11px;"
                 "font-weight: bold;"
                 "border-radius: 4px;"
                 "padding: 2px 6px;"
@@ -5849,6 +6181,7 @@ class BiosServiceTool(QMainWindow):
                 "background-color: #14171a;"
                 "border: 1px solid #273038;"
                 "font-family: Consolas, monospace;"
+                "font-size: 11px;"
                 "font-weight: bold;"
                 "border-radius: 4px;"
                 "padding: 2px 6px;"
@@ -5917,19 +6250,37 @@ class BiosServiceTool(QMainWindow):
 
     @Slot(str, str, str, str, str)
     def _on_dmi_update(self, brand, model, platform, mac, serial):
-        """Slot: receives DMI data from background thread via signal and updates UI labels."""
+        """Slot: receives summary DMI strings from background thread and updates UI dynamically."""
         if hasattr(self, 'dmi_lbl_brand'):
-            self._set_dmi_label(self.dmi_lbl_brand, brand)
-            self._set_dmi_label(self.dmi_lbl_model, model)
-            self._set_dmi_label(self.dmi_lbl_platform, platform)
-            self._set_dmi_label(self.dmi_lbl_mac, mac)
-            self._set_dmi_label(self.dmi_lbl_serial, serial)
-            
+            details = {}
+            if self._is_valid_dmi_text(model):
+                details["System Model"] = model
+            if self._is_valid_dmi_text(platform):
+                details["Platform"] = platform
+            if self._is_valid_dmi_text(mac):
+                details["MAC Address"] = mac
+            if self._is_valid_dmi_text(serial):
+                details["Serial Number"] = serial
+            self._populate_dmi_panel(brand, details=details)
+
             # Dynamically update SAVE DMI button state (Model or Serial required)
             self._refresh_save_dmi_state()
 
             # TRIGGER DYNAMIC BRAND TOOLS
             self._update_brand_tools(brand)
+
+    @Slot(object)
+    def _on_dmi_details_update(self, payload):
+        """Slot: receives full DMI details dict from background thread and builds dynamic boxes."""
+        if not isinstance(payload, dict) or not hasattr(self, 'dmi_lbl_brand'):
+            return
+        brand = payload.get("brand", "Unknown")
+        details = payload.get("details", {})
+        offsets = payload.get("offsets", {})
+        regions = payload.get("regions", {})
+        self._populate_dmi_panel(brand, details=details, offsets=offsets, regions=regions)
+        self._refresh_save_dmi_state()
+        self._update_brand_tools(brand)
 
     @Slot(str)
     def _update_brand_tools(self, dmi_brand):
@@ -5948,6 +6299,9 @@ class BiosServiceTool(QMainWindow):
             if hasattr(self, 'btn_password_remove'):
                 self.btn_password_remove.setText("PASSWORD REMOVE")
             return
+
+        if hasattr(self, 'dmi_lbl_brand'):
+            self._set_dmi_label(self.dmi_lbl_brand, dmi_brand)
 
         # Try to find a matching brand plugin or brand name
         plugin = BrandManager.get_plugin_for_brand(dmi_brand)
@@ -8184,13 +8538,14 @@ class BiosServiceTool(QMainWindow):
                     offsets = info.get("Offsets", {})
                     reg_map = info.get("Regions", {})
                     
-                    # Emit signal to update DMI Box safely from background thread
+                    # Emit signal to populate dynamic DMI Box safely from background thread
                     if hasattr(self, 'dmi_lbl_brand'):
-                        model_str = details.get("System Model", details.get("Product Name", details.get("Model", "N/A")))
-                        plat_str  = details.get("Platform", "N/A")
-                        mac_str   = details.get("MAC Address", "N/A")
-                        ser_str   = details.get("Serial Number", details.get("System Serial Number", details.get("Service Tag", details.get("SNID", "N/A"))))
-                        self.dmi_update_signal.emit(brand, model_str, plat_str, mac_str, ser_str)
+                        self.dmi_details_signal.emit({
+                            "brand": brand,
+                            "details": details if isinstance(details, dict) else {},
+                            "offsets": offsets if isinstance(offsets, dict) else {},
+                            "regions": reg_map if isinstance(reg_map, dict) else {},
+                        })
 
 
                     import time
@@ -8512,16 +8867,24 @@ class BiosServiceTool(QMainWindow):
 
         fields = profile.get("fields", {})
         ser_val  = fields.get("Serial Number", {}).get("value", fields.get("System Serial Number", {}).get("value", "N/A"))
-        mod_val  = fields.get("System Model", {}).get("value", fields.get("Model", {}).get("value", "N/A"))
-        mac_val  = fields.get("MAC Address", {}).get("value", "N/A")
-        plat_val = fields.get("Platform", {}).get("value", "N/A")
+
+        loaded_details = {}
+        loaded_offsets = {}
+        loaded_regions = {}
+        for fk, fv in fields.items():
+            if isinstance(fv, dict):
+                val_s = fv.get("value", "")
+                if self._is_valid_dmi_text(val_s):
+                    loaded_details[fk] = val_s
+                    if fv.get("offset"):
+                        loaded_offsets[fk] = fv.get("offset")
+                    if fv.get("region"):
+                        loaded_regions[fk] = fv.get("region")
 
         if hasattr(self, 'dmi_lbl_brand'):
-            self._set_dmi_label(self.dmi_lbl_brand, prof_brand)
-            self._set_dmi_label(self.dmi_lbl_model, mod_val)
-            self._set_dmi_label(self.dmi_lbl_platform, plat_val)
-            self._set_dmi_label(self.dmi_lbl_mac, mac_val)
-            self._set_dmi_label(self.dmi_lbl_serial, ser_val)
+            self._populate_dmi_panel(prof_brand, details=loaded_details, offsets=loaded_offsets, regions=loaded_regions)
+            self._refresh_save_dmi_state()
+            self._update_brand_tools(prof_brand)
 
         self.log_to_terminal(
             f"[SUCCESS] DMI Profile Loaded & Verified: <font color='#ffd600'><b>{os.path.basename(file_path)}</b></font> "
@@ -8705,11 +9068,7 @@ class BiosServiceTool(QMainWindow):
         
         # Reset UI Labels & Buttons
         if hasattr(self, 'dmi_lbl_brand'):
-            self._set_dmi_label(self.dmi_lbl_brand, "N/A")
-            self._set_dmi_label(self.dmi_lbl_model, "N/A")
-            self._set_dmi_label(self.dmi_lbl_platform, "N/A")
-            self._set_dmi_label(self.dmi_lbl_mac, "N/A")
-            self._set_dmi_label(self.dmi_lbl_serial, "N/A")
+            self._populate_dmi_panel("N/A", default_mode=True)
             self.cached_dmi_info = None
             self.staged_dmi_profile = None
             if hasattr(self, 'btn_save_dmi'):
@@ -9003,11 +9362,7 @@ class BiosServiceTool(QMainWindow):
 
         # Immediate DMI labels reset
         if hasattr(self, 'dmi_lbl_brand'):
-            self._set_dmi_label(self.dmi_lbl_brand, "Detecting...")
-            self._set_dmi_label(self.dmi_lbl_model, "N/A")
-            self._set_dmi_label(self.dmi_lbl_platform, "N/A")
-            self._set_dmi_label(self.dmi_lbl_mac, "N/A")
-            self._set_dmi_label(self.dmi_lbl_serial, "N/A")
+            self._populate_dmi_panel("Detecting...", default_mode=True)
 
         self.log_to_terminal(f"[INFO] Initializing analysis for: {os.path.basename(file_path)}")
 

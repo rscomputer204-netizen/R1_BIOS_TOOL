@@ -157,7 +157,13 @@ def validate_and_trim(candidate_path, target_size, old_bios_region=None, log_cal
                 if not is_bottom_blank:
                     footer_verified = [
                         st for st in alt_starts
-                        if data[st + target_size - 16 : st + target_size] == old_tail[-16:]
+                        if (
+                            data[st + target_size - 16 : st + target_size] == old_tail[-16:]
+                            or (
+                                data[st + target_size - 48 : st + target_size - 16] == old_tail[-48:-16]
+                                and data[st + target_size - 2 : st + target_size] == old_tail[-2:]
+                            )
+                        )
                     ]
                     if footer_verified:
                         valid_candidates = footer_verified
@@ -170,7 +176,7 @@ def validate_and_trim(candidate_path, target_size, old_bios_region=None, log_cal
                     num_lines = len(alt_blk) // 16
                     break
 
-        # Tier 3: Major BIOS update fallback — Reset Vector + matching _FVH volume geometry
+        # Tier 3: Major BIOS update fallback — Reset Vector (exact or [-48:-16] prefix) + matching _FVH volume geometry
         if not valid_candidates and not is_bottom_blank:
             old_fv_offs = []
             fv_i = old_bios_region.find(b"_FVH")
@@ -178,27 +184,67 @@ def validate_and_trim(candidate_path, target_size, old_bios_region=None, log_cal
                 if fv_i >= 40:
                     old_fv_offs.append(fv_i - 40)
                 fv_i = old_bios_region.find(b"_FVH", fv_i + 4)
-            # Exact scan for Reset Vector tail[-16:] in candidate
-            rv_sig = old_tail[-16:]
-            if len(set(rv_sig)) >= 3:
-                pos = data.find(rv_sig, target_size - 16)
+
+            def _scan_reset_vector(sig_bytes: bytes, sig_tail_dist: int):
+                if len(set(sig_bytes)) < 3:
+                    return None
+                pos = data.find(sig_bytes, max(0, target_size - sig_tail_dist))
                 while pos != -1:
-                    cand_st = pos + 16 - target_size
+                    cand_st = pos + sig_tail_dist - target_size
                     if 0 <= cand_st <= diff:
-                        # Verify leading blank boundary OR at least 2 _FVH signatures at exact backup positions
                         sl = data[cand_st : cand_st + target_size]
-                        fv_matches = sum(1 for fvo in old_fv_offs if 0 <= fvo <= target_size - 48 and sl[fvo + 40 : fvo + 44] == b"_FVH")
+                        fv_matches = sum(
+                            1 for fvo in old_fv_offs
+                            if 0 <= fvo <= target_size - 48 and sl[fvo + 40 : fvo + 44] == b"_FVH"
+                        )
                         blank_match = (
                             top_anchor_offset >= 0x10000
                             and sl[:0x1000].count(b'\xff') >= 4080
                             and old_bios_region[:0x1000].count(b'\xff') >= 4080
                         )
                         if fv_matches >= 2 or blank_match:
-                            valid_candidates = [cand_st]
-                            matched_offset_used = target_size - 16
-                            log_callback(f"[INFO] Major BIOS version update matched via Reset Vector + Firmware Volume geometry ({fv_matches} FV matches).")
-                            break
-                    pos = data.find(rv_sig, pos + 1)
+                            return cand_st, fv_matches
+                    pos = data.find(sig_bytes, pos + 1)
+                return None
+
+            rv_hit = _scan_reset_vector(old_tail[-16:], 16)
+            if rv_hit is None:
+                rv_hit = _scan_reset_vector(old_tail[-48:-16], 48)
+            if rv_hit is not None:
+                cand_st, fv_matches = rv_hit
+                valid_candidates = [cand_st]
+                matched_offset_used = target_size - 16
+                log_callback(f"[INFO] Major BIOS version update matched via Reset Vector + Firmware Volume geometry ({fv_matches} FV matches).")
+
+        # Tier 3c: Embedded Intel Flash Descriptor (FD) BIOS Region Slicer (e.g., Insyde .fd / full SPI capsules)
+        if not valid_candidates:
+            import struct as _struct
+            fd_pos = data.find(b"\x5a\xa5\xf0\x0f")
+            while fd_pos != -1:
+                fd_base = fd_pos - 0x10
+                if 0 <= fd_base and fd_base + 0x50 <= cand_size:
+                    try:
+                        flmap0 = _struct.unpack_from("<I", data, fd_base + 0x14)[0]
+                        frba = ((flmap0 >> 16) & 0xFF) << 4
+                        if 0x20 <= frba <= 0xE0 and fd_base + frba + 8 <= cand_size:
+                            freg1 = _struct.unpack_from("<I", data, fd_base + frba + 4)[0]
+                            r_base = (freg1 & 0x7FFF) << 12
+                            r_lim = (((freg1 >> 16) & 0x7FFF) << 12) | 0xFFF
+                            r_size = (r_lim - r_base + 1) if r_lim >= r_base else 0
+                            cand_st = fd_base + r_base
+                            if r_size == target_size and 0 <= cand_st <= diff:
+                                sl = data[cand_st : cand_st + target_size]
+                                has_fv = b"_FVH" in sl
+                                rv_tail = sl[-16:]
+                                valid_rv = rv_tail[-2:] in (b"\xec\xff", b"\xfe\xff", b"\xff\xff") or b"\xe9" in rv_tail or b"\xea" in rv_tail
+                                if has_fv and (valid_rv or is_bottom_blank):
+                                    valid_candidates = [cand_st]
+                                    matched_offset_used = cand_st
+                                    log_callback(f"[INFO] Matched official BIOS region via Embedded Intel Flash Descriptor (FD @ 0x{fd_base:X}, Region @ +0x{cand_st:X}).")
+                                    break
+                    except Exception:
+                        pass
+                fd_pos = data.find(b"\x5a\xa5\xf0\x0f", fd_pos + 4)
 
         # Tier 3b: Lenovo Split EC (_EC\x01 / prefix) + UEFI FV Capsule (.FL1) Reconstruction
         if not valid_candidates and old_bios_region[:4] == b"_EC\x01":
