@@ -160,15 +160,34 @@ def find_fit_executable(version_str, external_dir="external", chipset_hint=None)
     candidates = find_fit_candidates(version_str, external_dir, chipset_hint=chipset_hint)
     return candidates[0][1] if candidates else None
 
+def uses_slash_fit_cli(fit_exe_path: str) -> str:
+    """
+    Detect legacy Intel FIT/FITC CLI flavor:
+    - 'fitc': legacy fitc.exe (v7-v10) using /b /w /s /d /save
+    - 'txe_v2': Intel TXE/FIT v2.x (e.g. FIT v2.0.5.3112) using /w /s /d /save (no /b on decompose)
+    - '': modern FIT v11+ / MFIT using -f / --decompose
+    """
+    p_str = str(fit_exe_path or "")
+    low = p_str.lower()
+    if "fitc.exe" in low:
+        return "fitc"
+    folder = Path(p_str).parent.name.lower()
+    if re.search(r"(?:fit|txe)\s*v?(?:[1-9]|10)\.", folder):
+        return "txe_v2"
+    return ""
+
+
 def find_partition_files(decomp_dir, region_keyword):
     """
     Finds all files in the decompile folder that match a specific region type.
-    Includes robust aliases for FITC, FIT, and MFIT across ME/CSME generations.
+    Includes robust aliases for FITC, FIT, and MFIT across ME/TXE/CSME generations.
     Ignores temporary, backup, and log files.
     """
     keyword_map = {
         "ME": [
             'me region.bin', 'me_region.bin', 'meregion.bin', 'me.bin',
+            'txe region.bin', 'txe_region.bin', 'txeregion.bin', 'txe.bin',
+            'cstxe.bin', 'cstxe region.bin',
             'cse_me.bin', 'csme.bin', 'cse region.bin', 'cse_region.bin', 'cseregion.bin',
             'me sub partition.bin', 'me_sub_partition.bin', 'mesubpartition.bin'
         ],
@@ -580,6 +599,12 @@ def execute_fit_decompile(bios_path, version_string, workspace_dir, terminal_cal
 
         if is_mfit_tool:
             cmd = [abs_fit_exe, "--decompose", abs_temp_bios, "--saveconfig", abs_xml_path]
+        elif uses_slash_fit_cli(abs_fit_exe) == "fitc":
+            short_u = get_short_path(str(unique_dir))
+            cmd = [abs_fit_exe, "/b", "/w", short_u, "/s", short_u, "/d", short_u, "/save", abs_xml_path, abs_temp_bios]
+        elif uses_slash_fit_cli(abs_fit_exe) == "txe_v2":
+            short_u = get_short_path(str(unique_dir))
+            cmd = [abs_fit_exe, "/w", short_u, "/s", short_u, "/d", short_u, "/save", abs_xml_path, abs_temp_bios]
         else:
             cmd = [abs_fit_exe, "-f", abs_temp_bios, "-save", abs_xml_path, "-i", "disable"]
 
@@ -697,14 +722,17 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
         shutil.copy2(corrupt_bios_path, temp_corrupt)
         xml_path = fit_workspace / "config.xml"
         is_mfit_tool = fit_exe.lower().endswith("mfit.exe")
-        is_legacy_fitc = "fitc.exe" in str(fit_exe_safe).lower()
+        slash_flavor = uses_slash_fit_cli(fit_exe)
+        short_ws = get_short_path(str(fit_workspace))
         
         # ── 1. RUN DECOMPILE TO GET CONFIG & EXTRACTED PARTITIONS ─────────────
         print_terminal_log(terminal_callback, f"[INFO] Running Intel FIT Decompile via {tool_name}...")
         if is_mfit_tool:
             cmd = [fit_exe_safe, "--decompose", temp_corrupt.name, "--saveconfig", xml_path.name.replace(" ", "_")]
-        elif is_legacy_fitc:
-            cmd = [fit_exe_safe, "/b", "/w", str(fit_workspace), "/s", str(fit_workspace), "/d", str(fit_workspace), "/save", xml_path.name.replace(" ", "_"), temp_corrupt.name]
+        elif slash_flavor == "fitc":
+            cmd = [fit_exe_safe, "/b", "/w", short_ws, "/s", short_ws, "/d", short_ws, "/save", xml_path.name.replace(" ", "_"), temp_corrupt.name]
+        elif slash_flavor == "txe_v2":
+            cmd = [fit_exe_safe, "/w", short_ws, "/s", short_ws, "/d", short_ws, "/save", xml_path.name.replace(" ", "_"), temp_corrupt.name]
         else:
             cmd = [fit_exe_safe, "-f", temp_corrupt.name, "-save", xml_path.name.replace(" ", "_"), "-i", "disable"]
         
@@ -826,10 +854,11 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
         final_out = fit_workspace / "outimage.bin"
         if is_mfit_tool:
             cmd = [fit_exe_safe, "--decompose", temp_corrupt.name, "--loadconfig", xml_path.name, "--build", final_out.name]
-        elif is_legacy_fitc:
-            cmd = [fit_exe_safe, "/b", "/w", str(fit_workspace), "/s", str(fit_workspace), "/d", str(fit_workspace)]
+        elif slash_flavor:
+            cmd = [fit_exe_safe, "/b", "/w", short_ws, "/s", short_ws, "/d", short_ws]
             if clean_paths_dict.get("ME"):
-                cmd.extend(["/me", str(clean_paths_dict["ME"])])
+                me_flag = "/txe" if slash_flavor == "txe_v2" else "/me"
+                cmd.extend([me_flag, get_short_path(str(clean_paths_dict["ME"]))])
             cmd.append(xml_path.name)
         else:
             cmd = [fit_exe_safe, "-f", xml_path.name, "-b", "-o", final_out.name, "-i", "disable"]

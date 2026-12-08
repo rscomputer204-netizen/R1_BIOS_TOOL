@@ -20,9 +20,12 @@ from PySide6.QtGui import (
     QColor, QFont, QCursor, QPainter, QPen, QBrush, QLinearGradient
 )
 
-# Ensure local core can be imported
-sys.path.insert(0, os.path.dirname(__file__))
-from r1_extractor_core import R1ExtractorCore
+# Prefer package import so frozen disk overrides apply uniformly
+try:
+    from R1_Universal_Extractor.r1_extractor_core import R1ExtractorCore
+except ImportError:
+    sys.path.insert(0, os.path.dirname(__file__))
+    from r1_extractor_core import R1ExtractorCore
 
 
 class DropZoneWidget(QFrame):
@@ -48,7 +51,7 @@ class DropZoneWidget(QFrame):
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label.setStyleSheet("color: #00f3ff; font-weight: 800; font-family: 'Segoe UI', sans-serif; font-size: 13px; letter-spacing: 1.5px; background: transparent;")
 
-        self.sub_label = QLabel("Supports: .exe, .bin, .rom, .fd, .cap, .zip, .7z, .cab, .msi, .pkg  •  Click to Browse", self)
+        self.sub_label = QLabel("Supports: .exe, .bin, .rom, .fd, .cap, .fl1, .zip, .7z, .cab, .msi, .pkg  •  Click to Browse", self)
         self.sub_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.sub_label.setStyleSheet("color: #94a3b8; font-size: 11px; font-family: 'Segoe UI', sans-serif; background: transparent;")
 
@@ -76,7 +79,7 @@ class DropZoneWidget(QFrame):
         self._loaded_path = None
         self.title_label.setText("DROP BIOS INSTALLER OR FIRMWARE PACKAGE HERE")
         self.title_label.setStyleSheet("color: #00f3ff; font-weight: 800; font-family: 'Segoe UI', sans-serif; font-size: 13px; letter-spacing: 1.5px; background: transparent;")
-        self.sub_label.setText("Supports: .exe, .bin, .rom, .fd, .cap, .zip, .7z, .cab, .msi, .pkg  •  Click to Browse")
+        self.sub_label.setText("Supports: .exe, .bin, .rom, .fd, .cap, .fl1, .zip, .7z, .cab, .msi, .pkg  •  Click to Browse")
         self.sub_label.setStyleSheet("color: #94a3b8; font-size: 11px; font-family: 'Segoe UI', sans-serif; background: transparent;")
         self.update()
 
@@ -516,7 +519,7 @@ class R1ExtractorWindow(QMainWindow):
     def _browse_input(self):
         f, _ = QFileDialog.getOpenFileName(
             self, "Select BIOS Installer or Firmware File", "",
-            "BIOS & Installer Files (*.exe *.bin *.rom *.fd *.cap *.zip *.7z *.cab *.msi *.pkg);;All Files (*.*)"
+            "BIOS & Installer Files (*.exe *.bin *.rom *.fd *.cap *.fl1 *.fl2 *.wph *.bio *.img *.zip *.7z *.cab *.msi *.pkg);;All Files (*.*)"
         )
         if f:
             self.set_input_file(f)

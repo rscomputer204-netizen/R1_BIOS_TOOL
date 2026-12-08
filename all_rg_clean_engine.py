@@ -83,26 +83,30 @@ def get_xml_partition_input_file(xml_path, region_type: str = "BIOS"):
         if rtype == "BIOS":
             patterns = [
                 r'<InputFile\s+value="([^"]+)"[^>]*label="BIOS Binary File"',
-                r'<BiosRegion[^>]*>.*?<InputFile\s+value="([^"]+)"',
-                r'<InputFile\s+value="([^"]*BIOS[^"]*\.bin)"'
+                r'<InputFile\s+value="([^"]+)"[^>]*name="BIOS binary input file"',
+                r'<Region1[^>]*name="BIOS Region"[^>]*>(?:(?!</Region1>).)*?<InputFile\s+value="([^"]+)"',
+                r'<BiosRegion[^>]*>(?:(?!</BiosRegion>).)*?<InputFile\s+value="([^"]+)"',
+                r'<InputFile\s+value="([^"]*BIOS[^"\\/]*\.bin)"'
             ]
-        elif rtype in ("ME", "CSME", "CSE"):
+        elif rtype in ("ME", "CSME", "CSE", "TXE"):
             patterns = [
                 r'<MeRegionFile\s+value="([^"]+)"',
                 r'<CsmeRegionFile\s+value="([^"]+)"',
                 r'<InputFile\s+value="([^"]+)"[^>]*label="Intel\(R\)\s+ME\s+Binary\s+File"',
-                r'<(?:MeRegion|CsmeRegion)[^>]*>.*?<InputFile\s+value="([^"]+)"',
-                r'<InputFile\s+value="([^"]*(?:ME\s+Sub|ME\s+Region|CSE\s+Region)[^"]*\.bin)"'
+                r'<InputFile\s+value="([^"]+)"[^>]*name="TXE Binary Input File"',
+                r'<Region2[^>]*name="TXE Region"[^>]*>(?:(?!</Region2>).)*?<InputFile\s+value="([^"]+)"',
+                r'<(?:MeRegion|CsmeRegion)[^>]*>(?:(?!</(?:MeRegion|CsmeRegion)>).)*?<InputFile\s+value="([^"]+)"',
+                r'<InputFile\s+value="([^"]*(?:ME\s+Sub|ME\s+Region|CSE\s+Region|TXE\s+Region)[^"\\/]*\.bin)"'
             ]
         elif rtype == "EC":
             patterns = [
                 r'<InputFile\s+value="([^"]+)"[^>]*label="EC Binary File"',
-                r'<EcRegion[^>]*>.*?<InputFile\s+value="([^"]+)"'
+                r'<EcRegion[^>]*>(?:(?!</EcRegion>).)*?<InputFile\s+value="([^"]+)"'
             ]
         elif rtype in ("GBE", "GBE2"):
             patterns = [
                 r'<InputFile\s+value="([^"]+)"[^>]*label="GbE Binary File"',
-                r'<GbeRegion[^>]*>.*?<InputFile\s+value="([^"]+)"'
+                r'<GbeRegion[^>]*>(?:(?!</GbeRegion>).)*?<InputFile\s+value="([^"]+)"'
             ]
         else:
             patterns = []
@@ -693,7 +697,7 @@ def decompile_backup_bios_with_fit(bios_path: str, log_cb=print, workspace_dir: 
     """
     from fit_automator import (
         find_fit_candidates, get_short_path, validate_decompiled_structure,
-        find_partition_files
+        find_partition_files, uses_slash_fit_cli
     )
 
     if not bios_path or not os.path.exists(safe_path(bios_path)):
@@ -723,7 +727,7 @@ def decompile_backup_bios_with_fit(bios_path: str, log_cb=print, workspace_dir: 
 
     # 3. Setup clean isolated workspace inside application root (matching ME Clean 1:1)
     bios_file_p = Path(bios_path).resolve()
-    bios_stem = bios_file_p.stem
+    bios_stem = re.sub(r'[^A-Za-z0-9_-]', '_', bios_file_p.stem).strip('_') or "bios_image"
 
     fit_workspace = Path(workspace_dir) if workspace_dir else (Path(get_app_root()) / "FIT_WORKSPACE")
     if fit_workspace.exists():
@@ -735,6 +739,8 @@ def decompile_backup_bios_with_fit(bios_path: str, log_cb=print, workspace_dir: 
     decomp_ctx = None
 
     for attempt, (score, fit_exe) in enumerate(candidates[:10], 1):
+        if "ftoolc.exe" in fit_exe.lower():
+            continue
         tool_folder_name = Path(fit_exe).parent.name
         log_cb(f"[INFO] Intel FIT Decompile Attempt {attempt} of {min(10, len(candidates))}: Trying {tool_folder_name} (Score: {score})...")
         abs_fit_exe = get_short_path(os.path.abspath(fit_exe))
@@ -753,12 +759,17 @@ def decompile_backup_bios_with_fit(bios_path: str, log_cb=print, workspace_dir: 
 
         xml_path = fit_workspace / "config.xml"
         is_mfit = abs_fit_exe.lower().endswith("mfit.exe")
-        is_legacy_fitc = "fitc.exe" in abs_fit_exe.lower()
+        slash_flavor = uses_slash_fit_cli(fit_exe)
+        short_ws = get_short_path(str(fit_workspace))
+        short_temp_name = os.path.basename(get_short_path(str(temp_bios)))
+        short_xml_out = f"{short_ws}\\{xml_path.name}"
 
         if is_mfit:
             cmd = [abs_fit_exe, "--decompose", temp_bios.name, "--saveconfig", xml_path.name.replace(" ", "_")]
-        elif is_legacy_fitc:
-            cmd = [abs_fit_exe, "/b", "/w", str(fit_workspace), "/s", str(fit_workspace), "/d", str(fit_workspace), "/save", xml_path.name.replace(" ", "_"), temp_bios.name]
+        elif slash_flavor == "fitc":
+            cmd = [abs_fit_exe, "/b", "/w", short_ws, "/s", short_ws, "/d", short_ws, "/save", short_xml_out, short_temp_name]
+        elif slash_flavor == "txe_v2":
+            cmd = [abs_fit_exe, "/w", short_ws, "/s", short_ws, "/d", short_ws, "/save", short_xml_out, short_temp_name]
         else:
             cmd = [abs_fit_exe, "-f", temp_bios.name, "-save", xml_path.name.replace(" ", "_"), "-i", "disable"]
 
@@ -772,7 +783,7 @@ def decompile_backup_bios_with_fit(bios_path: str, log_cb=print, workspace_dir: 
             except Exception: pass
 
         try:
-            sub_res = subprocess.run(cmd, cwd=str(fit_workspace), capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
+            sub_res = subprocess.run(cmd, cwd=str(fit_workspace), capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000, timeout=45)
             sync_fit_logs_to_terminal(sub_res, log_cb=log_cb, fit_dir=fit_dir, workspace=fit_workspace, start_log_pos=log_pos)
             
             # Locate XML: check fit_workspace, fit_dir
@@ -794,12 +805,16 @@ def decompile_backup_bios_with_fit(bios_path: str, log_cb=print, workspace_dir: 
 
             # Locate decompiled directory inside fit_workspace
             decomp_target = fit_workspace / bios_stem
+            if not decomp_target.exists() and Path(short_temp_name).stem != bios_stem:
+                short_cand = fit_workspace / Path(short_temp_name).stem
+                if short_cand.exists():
+                    decomp_target = short_cand
             if not decomp_target.exists():
                 decomp_target = fit_workspace / "corrupt"
 
             # Check if created in fit_dir and move into fit_workspace (keeps fit_dir 100% clean)
             if not decomp_target.exists():
-                for cand_name in [bios_stem, "corrupt", Path(temp_bios).stem, Path(bios_path).stem, "image", "Decomp"]:
+                for cand_name in [bios_stem, Path(short_temp_name).stem, "corrupt", Path(temp_bios).stem, Path(bios_path).stem, "image", "Decomp"]:
                     cand_p = Path(fit_dir) / cand_name
                     if cand_p.exists() and cand_p.is_dir():
                         try:
@@ -811,7 +826,7 @@ def decompile_backup_bios_with_fit(bios_path: str, log_cb=print, workspace_dir: 
             if not decomp_target.exists():
                 if is_mfit:
                     subprocess.run([abs_fit_exe, "--decompose", temp_bios.name], cwd=str(fit_workspace), capture_output=True, creationflags=0x08000000)
-                elif not is_legacy_fitc and xml_path.exists():
+                elif not slash_flavor and xml_path.exists():
                     subprocess.run([abs_fit_exe, "-f", xml_path.name, "-b", "-o", "dummy_out.bin"],
                                    cwd=str(fit_workspace), capture_output=True, creationflags=0x08000000)
 
@@ -933,7 +948,7 @@ def compile_fit_workspace(decomp_ctx: dict, output_path: str, log_cb=print) -> b
     Compiles / Rebuilds firmware binary using Intel FIT tool.
     Strictly verifies image integrity before finalizing.
     """
-    from fit_automator import get_short_path, force_manufacturing_mode, verify_image_integrity
+    from fit_automator import get_short_path, force_manufacturing_mode, verify_image_integrity, uses_slash_fit_cli
 
     if not decomp_ctx or decomp_ctx.get("mode") != "fit":
         log_cb("[ERROR] FIT Rebuild Error: Invalid decompilation context. Direct write disabled to prevent motherboard damage.")
@@ -965,14 +980,16 @@ def compile_fit_workspace(decomp_ctx: dict, output_path: str, log_cb=print) -> b
     log_cb(f"[INFO] Compiling / Rebuilding BIOS firmware image via {tool_name}...")
 
     is_mfit = str(fit_exe).lower().endswith("mfit.exe")
-    is_legacy_fitc = "fitc.exe" in str(fit_exe_safe).lower()
+    slash_flavor = uses_slash_fit_cli(fit_exe)
 
     run_cwd = str(workspace)
+    short_cwd = get_short_path(run_cwd)
 
     if is_mfit:
         cmd = [fit_exe_safe, "--loadconfig", xml_path.name, "--build", final_out.name]
-    elif is_legacy_fitc:
-        cmd = [fit_exe_safe, "/b", "/w", str(run_cwd), "/s", str(run_cwd), "/d", str(run_cwd), xml_path.name]
+    elif slash_flavor:
+        short_xml_in = f"{short_cwd}\\{xml_path.name}"
+        cmd = [fit_exe_safe, "/b", "/w", short_cwd, "/s", short_cwd, "/d", short_cwd, short_xml_in]
     else:
         cmd = [fit_exe_safe, "-f", xml_path.name, "-b", "-o", final_out.name, "-i", "disable"]
 
@@ -988,7 +1005,7 @@ def compile_fit_workspace(decomp_ctx: dict, output_path: str, log_cb=print) -> b
 
     sub_res = None
     try:
-        sub_res = subprocess.run(cmd, cwd=str(run_cwd), capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
+        sub_res = subprocess.run(cmd, cwd=str(run_cwd), capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000, timeout=60)
     except Exception as e:
         log_cb(f"[WARNING] Rebuild process note: {e}")
 

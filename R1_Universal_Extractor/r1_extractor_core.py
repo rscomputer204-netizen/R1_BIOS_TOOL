@@ -931,23 +931,30 @@ class R1ExtractorCore:
                         except Exception:
                             pass
 
-                # 2. Nested Flasher Executables (e.g. InsydeFlash.exe, H2OFFT, Lenovo/Acer installers)
+                # 2. Nested Flasher Executables (e.g. InsydeFlash.exe, H2OFFT, Lenovo/Acer/Phoenix SCT installers)
                 elif ext == ".exe" and depth < 2:
                     try:
                         sz = os.path.getsize(nested_path)
                     except OSError:
                         sz = 0
 
-                    if sz > 2 * 1024 * 1024:
+                    if sz > 1 * 1024 * 1024:
                         nested_out = os.path.join(root, f"{os.path.splitext(file)[0]}_extracted")
-                        if not os.path.isdir(nested_out):
+                        if not os.path.isdir(nested_out) or not os.listdir(nested_out):
+                            # Check if a firmware image (>=1MB) is already extracted anywhere in root_dir
+                            fw_exts_check = (".bin", ".fd", ".rom", ".cap", ".fl1", ".bio", ".wph", ".img")
+                            has_existing_fw = any(
+                                fn.lower().endswith(fw_exts_check) and os.path.getsize(os.path.join(r_d, fn)) >= 1024 * 1024
+                                for r_d, _, f_ns in os.walk(root_dir)
+                                for fn in f_ns
+                            )
+
                             # Check first if it is an OEM protected SFX package (HP, Acer, Lenovo, Asus, etc.)
-                            if cls._is_protected_sfx(nested_path):
+                            if not has_existing_fw and cls._is_protected_sfx(nested_path):
                                 log(f"  [PROTECTED SFX] Detected OEM protected SFX: {file}")
                                 os.makedirs(nested_out, exist_ok=True)
                                 sfx_ok, sfx_files = cls._extract_protected_sfx_live(nested_path, nested_out, log)
                                 if sfx_ok and sfx_files:
-                                    # Copy BIOS files up to root as well for immediate visibility
                                     for bf in sfx_files:
                                         try:
                                             shutil.copy2(bf, os.path.join(root, os.path.basename(bf)))
@@ -955,14 +962,34 @@ class R1ExtractorCore:
                                             pass
                                     continue
 
+                            # Try Tier 1 vendor format decoders (e.g., Phoenix SCT $PACK, Insyde IFD, Dell PFS, AMI UCP)
+                            try:
+                                os.makedirs(nested_out, exist_ok=True)
+                                t1_ok, t1_name = cls._try_tier1_vendor_extract(nested_path, nested_out, log)
+                                if t1_ok and os.listdir(nested_out):
+                                    log(f"  [NESTED VENDOR] Extracted {file} via {t1_name}")
+                                    cls._recursive_sub_extract(nested_out, log, depth + 1)
+                                    continue
+                                shutil.rmtree(nested_out, ignore_errors=True)
+                            except Exception:
+                                shutil.rmtree(nested_out, ignore_errors=True)
+
+                            if has_existing_fw:
+                                continue
+
                             unpacked_ok = False
                             if p7z:
                                 try:
                                     cmd = [p7z, "x", nested_path, f"-o{nested_out}", "-y"]
                                     res = subprocess.run(cmd, capture_output=True, timeout=30)
                                     if res.returncode == 0 and os.path.isdir(nested_out) and os.listdir(nested_out):
-                                        # Check if 7-zip only extracted raw PE sections/overlay [0] without BIOS
                                         inner_items = os.listdir(nested_out)
+                                        pe_sections = {
+                                            '.text', '.data', '.rdata', '.rsrc', '.bss', '.edata',
+                                            '.idata', '.tls', '.didata', '.itext', '.pdata', '.reloc',
+                                            'CERTIFICATE', '[0]'
+                                        }
+                                        meaningful = [x for x in inner_items if x not in pe_sections]
                                         has_firmware = any(x.lower().endswith((".bin", ".fd", ".rom", ".cap", ".wph")) for x in inner_items)
                                         if not has_firmware and ("[0]" in inner_items or any(cls._is_protected_sfx(os.path.join(nested_out, ii)) for ii in inner_items)):
                                             log(f"  [PROTECTED SFX] Detected locked payload in {file}; invoking universal live unpacker...")
@@ -975,9 +1002,12 @@ class R1ExtractorCore:
                                                         pass
                                                 continue
 
-                                        log(f"  [NESTED EXE UNPACK] Extracted embedded payload from {file}")
-                                        unpacked_ok = True
-                                        cls._recursive_sub_extract(nested_out, log, depth + 1)
+                                        if meaningful:
+                                            log(f"  [NESTED EXE UNPACK] Extracted embedded payload from {file}")
+                                            unpacked_ok = True
+                                            cls._recursive_sub_extract(nested_out, log, depth + 1)
+                                        else:
+                                            shutil.rmtree(nested_out, ignore_errors=True)
                                 except Exception:
                                     pass
 
@@ -1026,8 +1056,8 @@ class R1ExtractorCore:
                     result["ec_firmware"].append(full_path)
                     continue
 
-                # Check for Intel ME / CSME Region
-                if ("me" in name_lower or "csme" in name_lower or "txei" in name_lower) and ext in bios_exts:
+                # Check for Intel ME / CSME / TXE Region (token-bounded so 'Home.bin'/'Name.bin' stay Main BIOS)
+                if re.search(r'(?:^|[_\-\s.])(?:me|csme|txe|txei)(?:[_\-\s.]|region|$)', name_lower) and "bios" not in name_lower and ext in bios_exts:
                     result["me_regions"].append(full_path)
                     continue
 
