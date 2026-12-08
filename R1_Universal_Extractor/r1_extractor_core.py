@@ -651,48 +651,51 @@ class R1ExtractorCore:
             if file_len < 0x100000: # Smaller than 1MB, unlikely full BIOS
                 return carved
 
-            # Search for Intel Flash Descriptor magic: 5A A5 F0 0F
+            # Search for Intel Flash Descriptor magic: 5A A5 F0 0F (signature sits at +0x10 inside 4KB FD)
             fd_indices = [m.start() for m in re.finditer(re.escape(cls.FD_MAGIC), data)]
-            for idx in fd_indices:
-                # Verify that this offset contains a plausible Flash Descriptor Map
-                if idx + 0x20 <= file_len:
-                    # FlMAP0 is at offset 0x14
-                    flmap0_raw = data[idx+0x14:idx+0x18]
-                    if len(flmap0_raw) == 4:
-                        flmap0 = struct.unpack("<I", flmap0_raw)[0]
-                        # Component Base = ((flmap0 >> 16) & 0xFF) << 4
-                        comp_base = ((flmap0 >> 16) & 0xFF) << 4
-                        if idx + comp_base + 4 <= file_len:
-                            # Read Component 0 & 1 density from FLCOMP register
-                            flcomp = struct.unpack("<I", data[idx+comp_base:idx+comp_base+4])[0]
-                            density_codes = [flcomp & 0x0F, (flcomp >> 4) & 0x0F]
-                            num_components = ((flmap0 >> 8) & 0x03) + 1
-                            
-                            # Standard Intel Density Table (0=512KB, 1=1MB, 2=2MB, 3=4MB, 4=8MB, 5=16MB, 6=32MB, 7=64MB)
-                            density_map = {
-                                0: 512 * 1024,
-                                1: 1024 * 1024,
-                                2: 2 * 1024 * 1024,
-                                3: 4 * 1024 * 1024,
-                                4: 8 * 1024 * 1024,
-                                5: 16 * 1024 * 1024,
-                                6: 32 * 1024 * 1024,
-                                7: 64 * 1024 * 1024
-                            }
-                            
-                            total_rom_size = density_map.get(density_codes[0], 0)
-                            if num_components > 1:
-                                total_rom_size += density_map.get(density_codes[1], 0)
-                            
-                            if total_rom_size in (4*1024*1024, 8*1024*1024, 16*1024*1024, 32*1024*1024, 64*1024*1024):
-                                if idx + total_rom_size <= file_len:
-                                    out_name = f"carved_SPI_BIOS_{total_rom_size // (1024*1024)}MB_at_0x{idx:X}.bin"
-                                    out_path = os.path.join(output_dir, out_name)
-                                    if not os.path.exists(out_path):
-                                        with open(out_path, "wb") as out_f:
-                                            out_f.write(data[idx:idx+total_rom_size])
-                                        log(f"  [CARVER] Identified & carved valid {total_rom_size // (1024*1024)}MB SPI ROM from offset 0x{idx:X}!")
-                                        carved.append(out_path)
+            density_map = {
+                0: 512 * 1024,
+                1: 1024 * 1024,
+                2: 2 * 1024 * 1024,
+                3: 4 * 1024 * 1024,
+                4: 8 * 1024 * 1024,
+                5: 16 * 1024 * 1024,
+                6: 32 * 1024 * 1024,
+                7: 64 * 1024 * 1024
+            }
+            for sig_idx in fd_indices:
+                # Try both standard fd_base = sig_idx - 0x10 (SPI start) and legacy fallback sig_idx
+                for fd_base in (sig_idx - 0x10, sig_idx):
+                    if fd_base < 0 or fd_base + 0x50 > file_len:
+                        continue
+                    flmap0 = struct.unpack_from("<I", data, fd_base + 0x14)[0]
+                    comp_base = (flmap0 & 0xFF) << 4  # FCBA is bits [7:0] << 4
+                    if comp_base < 0x20 or comp_base > 0xE0 or fd_base + comp_base + 4 > file_len:
+                        continue
+                    flcomp = struct.unpack_from("<I", data, fd_base + comp_base)[0]
+                    num_components = ((flmap0 >> 8) & 0x03) + 1
+                    # Support both modern 4-bit density codes and legacy Series 5-9 3-bit density codes
+                    for shift in (4, 3):
+                        mask = (1 << shift) - 1
+                        c0 = flcomp & mask
+                        c1 = (flcomp >> shift) & mask
+                        if c0 not in density_map:
+                            continue
+                        total_rom_size = density_map[c0]
+                        if num_components > 1 and c1 in density_map:
+                            total_rom_size += density_map[c1]
+                        if total_rom_size in (2*1024*1024, 4*1024*1024, 8*1024*1024, 16*1024*1024, 32*1024*1024, 64*1024*1024):
+                            if fd_base + total_rom_size <= file_len:
+                                out_name = f"carved_SPI_BIOS_{total_rom_size // (1024*1024)}MB_at_0x{fd_base:X}.bin"
+                                out_path = os.path.join(output_dir, out_name)
+                                if not os.path.exists(out_path):
+                                    with open(out_path, "wb") as out_f:
+                                        out_f.write(data[fd_base:fd_base+total_rom_size])
+                                    log(f"  [CARVER] Identified & carved valid {total_rom_size // (1024*1024)}MB SPI ROM from offset 0x{fd_base:X}!")
+                                    carved.append(out_path)
+                                break
+                    if carved:
+                        break
 
             # Search for Insyde Firmware markers: $_IFLASH_$ or $IBIOS$
             insyde_markers = [b"$_IFLASH_$", b"$IBIOS$", b"$_H2O_BIOS_$"]
@@ -782,6 +785,33 @@ class R1ExtractorCore:
 
             user_temp = os.environ.get("TEMP", os.path.expanduser("~\\AppData\\Local\\Temp"))
             win_temp = r"C:\Windows\Temp"
+            forbidden_dirs = {
+                os.path.normcase(os.path.abspath(p))
+                for p in (
+                    dest_dir,
+                    os.path.dirname(exe_path),
+                    user_temp,
+                    win_temp,
+                    r"C:\Windows",
+                    r"C:\Windows\System32",
+                    os.path.expanduser("~"),
+                )
+                if p
+            }
+
+            def _is_valid_sfx_dir(cand_dir: str) -> bool:
+                if not cand_dir or not os.path.isdir(cand_dir):
+                    return False
+                norm = os.path.normcase(os.path.abspath(cand_dir))
+                if norm in forbidden_dirs or len(norm) <= 4:
+                    return False
+                try:
+                    return any(
+                        x.lower().endswith((".bin", ".fd", ".rom", ".cap", ".wph", ".fl1", ".hdr"))
+                        for x in os.listdir(cand_dir)
+                    )
+                except Exception:
+                    return False
 
             # Poll for unpacker payload location for up to 15 seconds
             start_time = time.time()
@@ -792,9 +822,9 @@ class R1ExtractorCore:
 
                 try:
                     p_obj = psutil.Process(proc.pid)
-                    # 1. Check parent working directory
+                    # 1. Check parent working directory (only if isolated & contains firmware)
                     c = p_obj.cwd()
-                    if c and c.lower() != dest_dir.lower() and os.path.isdir(c):
+                    if _is_valid_sfx_dir(c):
                         found_cwd = c
                         break
 
@@ -806,11 +836,11 @@ class R1ExtractorCore:
                                 ch_exe = ch.exe()
                                 if ch_exe and os.path.isfile(ch_exe):
                                     ch_dir = os.path.dirname(ch_exe)
-                                    if ch_dir and ch_dir.lower() != dest_dir.lower() and os.path.isdir(ch_dir):
+                                    if _is_valid_sfx_dir(ch_dir):
                                         found_cwd = ch_dir
                                         break
                                 ch_cwd = ch.cwd()
-                                if ch_cwd and ch_cwd.lower() != dest_dir.lower() and os.path.isdir(ch_cwd):
+                                if _is_valid_sfx_dir(ch_cwd):
                                     found_cwd = ch_cwd
                                     break
                             except Exception:

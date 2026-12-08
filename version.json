@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.92",
+    "version": "R1.1.0.93",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 r1_extractor_gui.py: Enhanced firmware extraction routines for OEM update packages.",
-    "date": "2026-12-08 05:54:42"
+    "changelog": "\u2022 r1_extractor_core.py: Enhanced firmware extraction routines for OEM update packages.",
+    "date": "2026-12-08 07:18:20"
 }
