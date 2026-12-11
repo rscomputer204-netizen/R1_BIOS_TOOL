@@ -179,11 +179,11 @@ class DMIExtractor:
         scores = {b: 0 for b in brands_all}
 
         # ── TIER 1: Definitive manufacturer strings (O(N) Boyer-Moore direct checks) ──────────────
-        # ASUS Definitive Signatures
+        # ASUS Definitive Signatures. The $FID header is shared with MSI;
+        # its presence alone is not evidence of the manufacturer.
         if (b"ASUSTeK COMPUTER INC." in content or b"ASUSTeK" in content or b"ASUSTEK" in content
                 or b"_ASUS_" in content or b"$ASUS$" in content or b"_ASUS_Notebook" in content
-                or b"ASUS_BKLB_NB" in content or b"AsusSetup" in content or b"AsusSmbios" in content
-                or b"$FID\x04\x78\x00" in content):
+                or b"ASUS_BKLB_NB" in content or b"AsusSetup" in content or b"AsusSmbios" in content):
             scores["ASUS"] += 100
         elif b"ASUS" in content:
             scores["ASUS"] += 35
@@ -225,7 +225,8 @@ class DMIExtractor:
             scores["Acer"] += 50
 
         # MSI Definitive Signatures
-        if b"Micro-Star International" in content or b"MSI Notebook" in content:
+        if (b"Micro-Star International" in content or b"MSI Notebook" in content
+                or b"MSI_NBMEGABOOK" in content):
             scores["MSI"] += 100
 
         # Apple Definitive Signatures
@@ -903,12 +904,75 @@ class DMIExtractor:
             results["Offsets"]["Serial Number"] = f"0x{sn_match.start():X}"
 
     @staticmethod
-    def _extract_asus_msi_legacy(content, results):
-        """Legacy MSI/ASUS fallback scanner for when no dedicated extractor is available."""
-        sn_match = re.search(rb'(?:MSI|Micro-Star).*?\b([A-Z0-9]{10,15})\b', content, re.DOTALL | re.IGNORECASE)
-        if sn_match:
-            results["Details"]["Serial Number"] = sn_match.group(1).decode('ascii')
-            results["Offsets"]["Serial Number"] = f"0x{sn_match.start():X}"
+    def _extract_msi(content, results, regions=None, log_cb=None):
+        """Read inline AMI NVAR DmiVar values, never a nearby string or label offset."""
+        from uuid import UUID
+
+        start, limit = 0, len(content)
+        for name, region in (regions or {}).items():
+            if name.upper() == "BIOS":
+                start = max(0, region["offset"])
+                limit = min(limit, region["offset"] + region["size"])
+                break
+
+        # DmiVar encodes SMBIOS type, handle, field offset and index.
+        fields = {
+            (b"01", b"05"): "System Model",
+            (b"01", b"07"): "Serial Number",
+            (b"01", b"08"): "UUID",
+            (b"03", b"07"): "Chassis Serial",
+        }
+        # Accept only complete, live inline ASCII-name records with no next link.
+        # A standalone DmiVar string (e.g. a firmware template) is not a record.
+        record = re.compile(
+            rb"NVAR(?P<size>..)\xff\xff\xff\x83.DmiVar"
+            rb"(?P<type>01|03)[0-9A-Fa-f]{4}(?P<field>05|07|08)00\x00",
+            re.DOTALL,
+        )
+        copies = {}
+        for match in record.finditer(content, start, limit):
+            field = fields.get((match["type"], match["field"]))
+            value_start = match.end()
+            record_end = match.start() + int.from_bytes(match["size"], "little")
+            if field is None or not value_start < record_end <= limit:
+                continue
+            payload = content[value_start:record_end]
+            if field == "UUID":
+                if len(payload) != 16 or payload in (b"\x00" * 16, b"\xff" * 16):
+                    continue
+                value, length, encoding = str(UUID(bytes_le=payload)).upper(), 16, "BINARY"
+            else:
+                if not re.fullmatch(rb"[\x20-\x7e]{1,127}\x00", payload):
+                    continue
+                value = payload[:-1].decode("ascii")
+                if value.strip().lower() in {"", "none", "unknown", "default string",
+                                             "to be filled by o.e.m.", "system serial number"}:
+                    continue
+                length, encoding = len(payload) - 1, "ASCII"
+            copies.setdefault(field, []).append((value, value_start, length, encoding))
+
+        for field, entries in copies.items():
+            if len({entry[0] for entry in entries}) != 1:
+                if log_cb:
+                    log_cb(f"[WARNING] MSI: conflicting DmiVar copies for {field}; omitted.")
+                continue
+            value, offset, length, encoding = entries[0]
+            results["Details"][field] = value
+            results["Offsets"][field] = f"0x{offset:X}"
+            results["EndOffsets"][field] = f"0x{offset + length:X}"
+            results["Lengths"][field] = length
+            results["Encodings"][field] = encoding
+            results["AllOccurrences"][field] = [
+                {
+                    "value": value, "offset": f"0x{address:X}",
+                    "end_offset": f"0x{address + length:X}", "length": length,
+                    "encoding": encoding, "is_primary": index == 0,
+                    "type": "primary" if index == 0 else "secondary",
+                }
+                for index, (_, address, _, _) in enumerate(entries)
+            ]
+        if log_cb and not any(field in results["Details"] for field in fields.values()):
+            log_cb("[INFO] MSI: no verified DmiVar identity records found.")
 
     @staticmethod
     def _extract_generic(content, results):
@@ -1005,25 +1069,18 @@ class DMIExtractor:
             elif brand == "ASUS":
                 DMIExtractor._extract_asus(content, results, bios_path=bios_path, log_cb=log_cb)
             elif brand == "MSI":
-                DMIExtractor._extract_asus_msi_legacy(content, results)
+                DMIExtractor._extract_msi(content, results, regions=regions, log_cb=log_cb)
             
             time.sleep(0.01) # UI Breathe
 
-            # Run Advanced Structured Parsing (SMBIOS & NVRAM)
-            if log_cb: log_cb("[INFO] Parsing SMBIOS tables and UEFI NVRAM structures...")
-            DMIExtractor._parse_smbios_tables(content, results, brand=brand)
-            DMIExtractor._parse_uefi_nvram(content, results, brand=brand)
-
-            # Run generic extraction for gaps
-            if log_cb: log_cb("[INFO] Performing deep scan for DMI labels...")
-            
-            # Optimization: Only scan for labels we don't have yet
-            for i, label in enumerate(DMIExtractor.GENERIC_LABELS):
-                label_str = label.decode()
-                if label_str not in results["Details"]:
-                    pass
-            
-            DMIExtractor._extract_generic(content, results)
+            # For MSI, unstructured labels must not refill missing or conflicting
+            # identity fields or report the address of the label as the value.
+            if brand != "MSI":
+                if log_cb: log_cb("[INFO] Parsing SMBIOS tables and UEFI NVRAM structures...")
+                DMIExtractor._parse_smbios_tables(content, results, brand=brand)
+                DMIExtractor._parse_uefi_nvram(content, results, brand=brand)
+                if log_cb: log_cb("[INFO] Performing deep scan for DMI labels...")
+                DMIExtractor._extract_generic(content, results)
 
             # Post-processing: Clean up cross-brand false positives
             if brand == "ASUS":
@@ -1054,7 +1111,8 @@ class DMIExtractor:
             plat_val = DMIExtractor.detect_platform(content, regions=regions)
             if plat_val and plat_val != "N/A":
                 results["Details"]["Platform"] = plat_val
-                results["Offsets"]["Platform"] = "0x0"
+                if brand != "MSI":  # Inferred platform has no DmiVar payload address.
+                    results["Offsets"]["Platform"] = "0x0"
                 results["Regions"]["Platform"] = "SYSTEM"
 
             # ── Universal Hardware MAC Address Discovery ─────────────────────────
@@ -1143,6 +1201,8 @@ class DMIExtractor:
                 "Windows OEM Key", "Board ID",
             ]
             for field_name in occ_fields:
+                if brand == "MSI" and field_name in results["AllOccurrences"]:
+                    continue  # Only named records are verified DMI mirrors.
                 val = results["Details"].get(field_name)
                 if not val or not isinstance(val, str):
                     continue

@@ -5720,7 +5720,7 @@ class BiosServiceTool(QMainWindow):
         self.dmi_lbl_model = self._create_dmi_value_label("N/A")
         self.dmi_lbl_platform = self._create_dmi_value_label("N/A")
         self.dmi_lbl_mac = self._create_dmi_value_label("N/A")
-        self.dmi_lbl_serial = DmiSerialLabel()
+        self.dmi_lbl_serial = DmiSerialLabel(self.dmi_form_container)
         self.dmi_lbl_serial.setMinimumWidth(0)
         self.dmi_lbl_serial.double_clicked.connect(self._on_dmi_serial_double_clicked)
         self._dmi_dynamic_widgets = []
@@ -5931,7 +5931,7 @@ class BiosServiceTool(QMainWindow):
         return bool(s) and s not in ("N/A", "Unknown", "None", "Detecting...", "?")
 
     def _create_dmi_key_label(self, text):
-        lbl = QLabel(text)
+        lbl = QLabel(text, self.dmi_form_container)
         lbl.setStyleSheet(
             "color: #94a3b8; font-family: 'Segoe UI', sans-serif; "
             "font-size: 11px; font-weight: 600;"
@@ -5944,7 +5944,7 @@ class BiosServiceTool(QMainWindow):
         return lbl
 
     def _create_dmi_value_label(self, value="N/A", tooltip=""):
-        lbl = QLabel("N/A")
+        lbl = QLabel("N/A", self.dmi_form_container)
         lbl.setMinimumWidth(0)
         lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         lbl.setWordWrap(True)
@@ -5975,15 +5975,7 @@ class BiosServiceTool(QMainWindow):
                 if w is not None:
                     w.hide()
                     if w not in core_widgets:
-                        w.setParent(None)
                         w.deleteLater()
-        for w in getattr(self, '_dmi_dynamic_widgets', []):
-            try:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-            except RuntimeError:
-                pass
         self._dmi_dynamic_widgets = []
 
     def _sync_dmi_scroll_height(self):
@@ -6038,6 +6030,12 @@ class BiosServiceTool(QMainWindow):
                 parts.append(f"Offset: {off}")
             return " | ".join(parts)
 
+        def _add_row(label, value):
+            # Attach the controls to the form before making either visible.
+            self.dmi_form_layout.addRow(label, value)
+            label.show()
+            value.show()
+
         self._clear_dmi_form_rows()
 
         if default_mode:
@@ -6048,7 +6046,6 @@ class BiosServiceTool(QMainWindow):
             self._set_dmi_label(self.dmi_lbl_serial, "N/A")
             for w in (self.dmi_lbl_brand, self.dmi_lbl_model, self.dmi_lbl_platform, self.dmi_lbl_mac, self.dmi_lbl_serial):
                 w.setToolTip("")
-                w.show()
             for key_text, val_w in (
                 ("Brand:", self.dmi_lbl_brand),
                 ("Model:", self.dmi_lbl_model),
@@ -6057,9 +6054,8 @@ class BiosServiceTool(QMainWindow):
                 ("Serial No:", self.dmi_lbl_serial),
             ):
                 k_lbl = self._create_dmi_key_label(key_text)
-                k_lbl.show()
                 self._dmi_dynamic_widgets.append(k_lbl)
-                self.dmi_form_layout.addRow(k_lbl, val_w)
+                _add_row(k_lbl, val_w)
             self._sync_dmi_scroll_height()
             QTimer.singleShot(0, self._sync_dmi_scroll_height)
             return
@@ -6079,11 +6075,9 @@ class BiosServiceTool(QMainWindow):
         rows_added = 0
         if self._is_valid_dmi_text(brand):
             k_lbl = self._create_dmi_key_label("Brand:")
-            k_lbl.show()
             self.dmi_lbl_brand.setToolTip(_tooltip_for("Brand"))
-            self.dmi_lbl_brand.show()
             self._dmi_dynamic_widgets.append(k_lbl)
-            self.dmi_form_layout.addRow(k_lbl, self.dmi_lbl_brand)
+            _add_row(k_lbl, self.dmi_lbl_brand)
             rows_added += 1
 
         core_specs = (
@@ -6095,11 +6089,9 @@ class BiosServiceTool(QMainWindow):
         for key_text, widget, src_k, val in core_specs:
             if self._is_valid_dmi_text(val):
                 k_lbl = self._create_dmi_key_label(key_text)
-                k_lbl.show()
                 widget.setToolTip(_tooltip_for(src_k))
-                widget.show()
                 self._dmi_dynamic_widgets.append(k_lbl)
-                self.dmi_form_layout.addRow(k_lbl, widget)
+                _add_row(k_lbl, widget)
                 rows_added += 1
 
         # Skip keys already represented by core rows (or duplicate alias values)
@@ -6141,10 +6133,8 @@ class BiosServiceTool(QMainWindow):
                 continue
             k_lbl = self._create_dmi_key_label(f"{k}:")
             v_lbl = self._create_dmi_value_label(str(v).strip(), tooltip=_tooltip_for(k))
-            k_lbl.show()
-            v_lbl.show()
             self._dmi_dynamic_widgets.extend([k_lbl, v_lbl])
-            self.dmi_form_layout.addRow(k_lbl, v_lbl)
+            _add_row(k_lbl, v_lbl)
             rows_added += 1
 
         # Fallback to standard placeholder rows if nothing valid existed
@@ -9899,16 +9889,6 @@ if __name__ == "__main__":
     splash.start_animation()
     app.processEvents()
 
-    start_splash_time = time.time()
-
-    # Phase 1: Smoothly animate from 0% to ~25%
-    while (time.time() - start_splash_time) < 0.65 and splash.progress < 25.0:
-        elapsed = time.time() - start_splash_time
-        pct = min(25.0, (elapsed / TOTAL_SPLASH_SEC) * 100.0)
-        splash.set_progress_val(pct)
-        app.processEvents()
-        time.sleep(0.015)
-
     # Phase 2: Check security gate
     splash.set_progress_val(28.0, "AUTHENTICATING SECURITY GATE...")
     app.processEvents()
@@ -9921,24 +9901,9 @@ if __name__ == "__main__":
     window.initialize_ui_window(show_now=False)
     app.processEvents()
 
-    # Phase 4: GUARANTEED 100% COMPLETION LOOP (Strictly reaches 100% in ~3s)
-    # Software will NEVER open prematurely before 100%!
-    curr_pct = max(splash.progress, 55.0)
-    while splash.progress < 100.0:
-        elapsed = time.time() - start_splash_time
-        target_pct = (elapsed / TOTAL_SPLASH_SEC) * 100.0
-        curr_pct += 0.85
-        pct = min(100.0, max(target_pct, curr_pct))
-        splash.set_progress_val(pct)
-        app.processEvents()
-        time.sleep(0.018)
-
-    # Phase 5: Display 100% and SYSTEM READY in neon green with full glowing rings
+    # All startup tasks finished. Do not hold the GUI thread to animate fake work.
     splash.set_progress_val(100.0, "SYSTEM READY")
     app.processEvents()
-    time.sleep(0.40)  # Let user clearly see 100% SYSTEM READY
-
-    # Phase 6: Transition to main window ONLY AFTER splash has fully completed 100%
     splash.close()
     window.show()
     window.raise_()
