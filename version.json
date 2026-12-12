@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.95",
+    "version": "R1.1.0.96",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 main: Updated main UI workflows, background timers, and terminal logging.",
-    "date": "2026-12-12 02:29:27"
+    "changelog": "\u2022 main: removed unsafe injection options.",
+    "date": "2026-12-12 09:46:40"
 }

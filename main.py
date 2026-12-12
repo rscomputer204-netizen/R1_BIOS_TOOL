@@ -684,9 +684,6 @@ class HexWidgetEventFilter(QObject):
         if event.type() == QEvent.Type.Close and obj == self.main_window.hex_widget:
             # Re-dock it
             self.main_window.toggle_hex_viewer_mode(False)
-            from PySide6.QtCore import QSettings
-            settings = QSettings("R1AILAB", "BIOS_TOOL")
-            settings.setValue("detached_hex_viewer", False)
             event.ignore() # Prevent actual destruction
             return True
         elif event.type() == QEvent.Type.DragEnter and obj in (self.main_window.hex_widget, getattr(self.main_window, 'hex_tabs', None)):
@@ -810,7 +807,8 @@ class SettingsDialog(QDialog):
         layout.addWidget(verify_group)
         
         # --- Display & Scanner Settings ---
-        self.cb_detach_hex = QCheckBox("Show Hex Viewer (Floating)")
+        self.cb_detach_hex = QCheckBox("Show Hex Viewer tab")
+        self.cb_detach_hex.setToolTip("Changing this option switches the view in this session. Startup always opens Terminal Log.")
         self.cb_detach_hex.setStyleSheet("""
             QCheckBox { color: #e2e8f0; font-size: 12px; font-weight: 600; }
             QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #283038; border-radius: 4px; background: #14171a; }
@@ -862,12 +860,14 @@ class SettingsDialog(QDialog):
         
     def accept(self):
         from PySide6.QtCore import QSettings
-        settings = QSettings("R1AILAB", "BIOS_TOOL")
-        settings.setValue("detached_hex_viewer", self.cb_detach_hex.isChecked())
-        mode = "hybrid" if self.rb_hybrid.isChecked() else "analog"
-        settings.setValue("repair_engine_mode", mode)
-        settings.setValue("auto_verify_me", self.cb_verify_me.isChecked())
-        settings.setValue("auto_verify_bios_rg", self.cb_verify_bios_rg.isChecked())
+        self.settings.setValue("repair_engine_mode", "analog")  # The sole supported engine.
+        self.settings.setValue("auto_verify_me", self.cb_verify_me.isChecked())
+        self.settings.setValue("auto_verify_bios_rg", self.cb_verify_bios_rg.isChecked())
+        self.settings.setValue("detached_hex_viewer", self.cb_detach_hex.isChecked())
+        self.settings.sync()
+        if self.settings.status() != QSettings.Status.NoError:
+            QMessageBox.warning(self, "Settings", "Could not save settings for this Windows user.")
+            return
         super().accept()
 
     def open_report_settings(self):
@@ -5562,10 +5562,7 @@ class BiosServiceTool(QMainWindow):
         self.hex_tabs.setAcceptDrops(True)
         self.hex_tabs.installEventFilter(self.hex_widget_filter)
         
-        # Ensure default display is always TERMINAL log by default on startup
-        from PySide6.QtCore import QSettings
-        settings = QSettings("R1AILAB", "BIOS_TOOL")
-        settings.setValue("detached_hex_viewer", False)
+        # Always start on the log. Opening Hex is an in-session action.
         self.switch_display_tab("TERMINAL")
         
         # Internet Status Indicator & Logs (Bottom Right)
@@ -6586,11 +6583,11 @@ class BiosServiceTool(QMainWindow):
 
     def show_settings_dialog(self):
         dialog = SettingsDialog(self)
-        if dialog.exec():
-            from PySide6.QtCore import QSettings
-            settings = QSettings("R1AILAB", "BIOS_TOOL")
-            detached = settings.value("detached_hex_viewer", False, type=bool)
-            self.toggle_hex_viewer_mode(detached)
+        old_hex_preference = dialog.cb_detach_hex.isChecked()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            new_hex_preference = dialog.cb_detach_hex.isChecked()
+            if new_hex_preference != old_hex_preference:
+                self.toggle_hex_viewer_mode(new_hex_preference)
 
     def switch_display_tab(self, mode: str):
         """Switch between TERMINAL, HEX VIEWER, and BODY VIEWER inside the shared display container."""
@@ -6647,10 +6644,6 @@ class BiosServiceTool(QMainWindow):
         if hasattr(self, 'btn_tab_body'):
             self.btn_tab_body.setStyleSheet(active_style if is_body else inactive_style)
 
-
-        from PySide6.QtCore import QSettings
-        settings = QSettings("R1AILAB", "BIOS_TOOL")
-        settings.setValue("detached_hex_viewer", is_hex)
 
     def toggle_hex_viewer_mode(self, detached: bool):
         self.switch_display_tab("HEX" if detached else "TERMINAL")
