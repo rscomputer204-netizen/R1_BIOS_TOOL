@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QLineEdit, QComboBox, QCheckBox, QDialogButtonBox,
                              QAbstractItemView, QInputDialog, QTextBrowser,
                              QTableWidget, QTableWidgetItem, QRadioButton,
-                             QListWidget, QListWidgetItem, QFormLayout, QGroupBox,
+                             QListWidget, QListWidgetItem, QLayout, QFormLayout, QGroupBox,
                              QStackedWidget, QStyledItemDelegate, QSizePolicy)
 from PySide6.QtCore import (Qt, QSize, QMetaObject, Q_ARG, Slot, QTimer, 
                             QAbstractTableModel, QModelIndex, Signal, Property, 
@@ -4660,7 +4660,58 @@ class ProfileEditDialog(QDialog):
         self.accept()
 
 
-class DmiSerialLabel(QLabel):
+class DmiValueText(QTextEdit):
+    """Selectable, plain DMI text. Soft wrapping never alters the stored value."""
+    def __init__(self, text, parent=None):
+        from PySide6.QtGui import QTextOption
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+        self.setAcceptRichText(False)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.document().setDocumentMargin(0)
+        self.setMinimumWidth(1)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.document().documentLayout().documentSizeChanged.connect(self._fit_text_height)
+        self.setPlainText(text)
+
+    def _fit_text_height(self, size):
+        from math import ceil
+        margins = self.contentsMargins()
+        height = max(1, ceil(size.height()) + margins.top() + margins.bottom())
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+
+    def _copy_full_value(self):
+        # Use the original plain text irrespective of cursor selection or soft wrapping.
+        QApplication.clipboard().setText(self.toPlainText())
+
+    def _show_context_menu(self, viewport_pos):
+        menu = QMenu(self)
+        copy_action = menu.addAction("Copy")
+        copy_action.setEnabled(bool(self.toPlainText()))
+        if menu.exec(self.viewport().mapToGlobal(viewport_pos)) == copy_action:
+            self._copy_full_value()
+        menu.deleteLater()
+
+    def text(self):
+        return self.toPlainText()
+
+    @Slot(str)
+    def setText(self, value):
+        self.setPlainText(value)
+
+    def wheelEvent(self, event):
+        # Let the containing DMI panel scroll, not the individual field.
+        event.ignore()
+
+
+class DmiSerialLabel(DmiValueText):
     """
     Interactive DMI Serial Label:
     - Normal state: dark slate background, grey text if N/A, cyan bold text if valid.
@@ -4673,10 +4724,6 @@ class DmiSerialLabel(QLabel):
     def __init__(self, parent=None):
         super().__init__("N/A", parent)
         self.setObjectName("DmiSerialLabel")
-        self.setWordWrap(True)
-        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._show_context_menu)
         self._target_brand = ""
         self._update_style(False)
 
@@ -4748,7 +4795,7 @@ class DmiSerialLabel(QLabel):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             self.setToolTip(f"Double-click to open {portal_name} (Serial copied to clipboard; paste with Ctrl+V)\nRight-click for Google/PartSurfer/Direct options")
             self.setStyleSheet("""
-                QLabel#DmiSerialLabel {
+                QTextEdit#DmiSerialLabel {
                     color: #4cd3e3;
                     background-color: #172227;
                     border: 1px solid #1f4a56;
@@ -4757,7 +4804,7 @@ class DmiSerialLabel(QLabel):
                     border-radius: 4px;
                     padding: 2px 6px;
                 }
-                QLabel#DmiSerialLabel:hover {
+                QTextEdit#DmiSerialLabel:hover {
                     color: #00f3ff;
                     background-color: #1c2e38;
                     border: 1px solid #00f3ff;
@@ -4767,7 +4814,7 @@ class DmiSerialLabel(QLabel):
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self.setToolTip("")
             self.setStyleSheet("""
-                QLabel#DmiSerialLabel {
+                QTextEdit#DmiSerialLabel {
                     color: #556270;
                     background-color: #14171a;
                     border: 1px solid #273038;
@@ -4790,7 +4837,7 @@ class DmiSerialLabel(QLabel):
     def _show_context_menu(self, pos):
         text = self.text().strip()
         if not text or text in ("N/A", "Unknown", "", "Detecting...", "?"):
-            return
+            return super()._show_context_menu(pos)
         menu = QMenu(self)
         menu.setStyleSheet("""
             QMenu {
@@ -4826,7 +4873,8 @@ class DmiSerialLabel(QLabel):
             asus_laptop_act = menu.addAction("Open ASUS Laptop Support (id=155)")
         google_act = menu.addAction("Search BIOS / Drivers on Google (All Sites)")
 
-        action = menu.exec(self.mapToGlobal(pos))
+        action = menu.exec(self.viewport().mapToGlobal(pos))
+        menu.deleteLater()
         if not action:
             return
 
@@ -4844,9 +4892,7 @@ class DmiSerialLabel(QLabel):
             webbrowser.open(target_url)
 
         if action == copy_act:
-            cb = QApplication.clipboard()
-            if cb:
-                cb.setText(text.strip())
+            self._copy_full_value()
         elif action == portal_act:
             self.double_clicked.emit(text)
         elif action == google_site_act:
@@ -5661,6 +5707,8 @@ class BiosServiceTool(QMainWindow):
 
         self.dmi_scroll_area = QScrollArea()
         self.dmi_scroll_area.setWidgetResizable(True)
+        self.dmi_scroll_area.setMinimumHeight(32)
+        self.dmi_scroll_area.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.dmi_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         self.dmi_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.dmi_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -5713,6 +5761,8 @@ class BiosServiceTool(QMainWindow):
         self.dmi_form_layout = QFormLayout(self.dmi_form_container)
         self.dmi_form_layout.setContentsMargins(6, 6, 6, 6)
         self.dmi_form_layout.setSpacing(7)
+        self.dmi_form_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
+        self.dmi_form_layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
         self.dmi_form_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         # Persistent core widgets (kept alive across dynamic rebuilds so references stay valid)
@@ -5721,7 +5771,6 @@ class BiosServiceTool(QMainWindow):
         self.dmi_lbl_platform = self._create_dmi_value_label("N/A")
         self.dmi_lbl_mac = self._create_dmi_value_label("N/A")
         self.dmi_lbl_serial = DmiSerialLabel(self.dmi_form_container)
-        self.dmi_lbl_serial.setMinimumWidth(0)
         self.dmi_lbl_serial.double_clicked.connect(self._on_dmi_serial_double_clicked)
         self._dmi_dynamic_widgets = []
 
@@ -5735,10 +5784,16 @@ class BiosServiceTool(QMainWindow):
 
         self._populate_dmi_panel("N/A", default_mode=True)
 
-        layout.addWidget(self.dmi_group)
+        self.dmi_group.setMinimumHeight(48)
+        self.dmi_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        layout.addWidget(self.dmi_group, 1)
         
         # DMI Action Buttons (SAVE, LOAD, APPLY)
-        dmi_btn_layout = QVBoxLayout()
+        # A separate footer reserves space for actions; only the data rows scroll.
+        dmi_actions = QWidget(parent_widget)
+        dmi_actions.setObjectName("DmiActionsFooter")
+        dmi_actions.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        dmi_btn_layout = QVBoxLayout(dmi_actions)
         dmi_btn_layout.setSpacing(6)
         dmi_btn_layout.setContentsMargins(0, 6, 0, 2)
         
@@ -5828,7 +5883,7 @@ class BiosServiceTool(QMainWindow):
         self.btn_apply_dmi.clicked.connect(self.apply_dmi_handler)
         dmi_btn_layout.addWidget(self.btn_apply_dmi)
         
-        layout.addLayout(dmi_btn_layout)
+        layout.addWidget(dmi_actions)
         
         # Recent Files button below DMI info
         self.btn_recent_files = QPushButton("Recent Files ▾")
@@ -5936,19 +5991,15 @@ class BiosServiceTool(QMainWindow):
             "color: #94a3b8; font-family: 'Segoe UI', sans-serif; "
             "font-size: 11px; font-weight: 600;"
         )
-        lbl.setMinimumWidth(0)
-        lbl.setMaximumWidth(108)
+        # Keep short field names on one line while leaving space for values.
+        lbl.setFixedWidth(96)
         lbl.setWordWrap(True)
         if hasattr(self, '_dmi_wheel_filter'):
             lbl.installEventFilter(self._dmi_wheel_filter)
         return lbl
 
     def _create_dmi_value_label(self, value="N/A", tooltip=""):
-        lbl = QLabel("N/A", self.dmi_form_container)
-        lbl.setMinimumWidth(0)
-        lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        lbl.setWordWrap(True)
-        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lbl = DmiValueText("N/A", self.dmi_form_container)
         if tooltip:
             lbl.setToolTip(tooltip)
         if hasattr(self, '_dmi_wheel_filter'):
@@ -5979,22 +6030,18 @@ class BiosServiceTool(QMainWindow):
         self._dmi_dynamic_widgets = []
 
     def _sync_dmi_scroll_height(self):
-        """Resize dmi_scroll_area height dynamically based on row count up to a scrollable cap."""
+        """Cap short forms at their content height, but allow tall forms to shrink and scroll."""
         if not hasattr(self, 'dmi_scroll_area') or not hasattr(self, 'dmi_form_layout'):
             return
         self.dmi_form_layout.activate()
-        self.dmi_form_container.adjustSize()
-        content_h = self.dmi_form_container.sizeHint().height()
-        if content_h <= 0:
-            content_h = self.dmi_form_layout.sizeHint().height()
-        extra_h = 10 if self.dmi_scroll_area.horizontalScrollBar().isVisible() else 4
-        target_h = max(38, min(content_h + extra_h, 200))
-        self.dmi_scroll_area.setFixedHeight(target_h)
-        self.dmi_scroll_area.updateGeometry()
-        if hasattr(self, 'dmi_group'):
-            self.dmi_group.setMinimumHeight(target_h + 14)
-            self.dmi_group.setMaximumHeight(target_h + 18)
-            self.dmi_group.updateGeometry()
+        content_height = self.dmi_form_layout.sizeHint().height()
+        margins = self.dmi_group.layout().contentsMargins()
+        frame_height = self.dmi_group.contentsMargins()
+        cap = min(200, max(38, content_height + 4))
+        self.dmi_group.setMaximumHeight(
+            cap + margins.top() + margins.bottom() + frame_height.top() + frame_height.bottom()
+        )
+        self.dmi_group.updateGeometry()
 
     def _populate_dmi_panel(self, brand="N/A", details=None, offsets=None, regions=None, default_mode=False):
         """
