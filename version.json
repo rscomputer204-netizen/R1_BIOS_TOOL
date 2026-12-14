@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.96",
+    "version": "R1.1.0.97",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 main: removed unsafe injection options.",
-    "date": "2026-12-12 09:46:40"
+    "changelog": "\u2022 Updated R1 Edtor installer.iss.",
+    "date": "2026-12-14 01:53:10"
 }

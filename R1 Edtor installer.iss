@@ -13,6 +13,12 @@
 #define DoubleAmp(Value) StringChange(Value, "&", "&&")
 #define EscapeConstArgument(Value) StringChange(StringChange(StringChange(Value, "%", "%25"), ",", "%2c"), "}", "%7d")
 
+; Refuse to package publisher or activation administration credentials in customer installers.
+#define ReleaseConfig AddBackslash(SourcePath) + "dist\R1_BIOS_TOOL\config\"
+#if FileExists(ReleaseConfig + "github_token.json") || FileExists(ReleaseConfig + "key_generator_config.json")
+#error Customer installer blocked: private administration configuration is present in the distribution folder. Review the activation backend before release.
+#endif
+
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.
 AppId={{65FD6276-2115-437D-8B08-A9C4449806C5}
