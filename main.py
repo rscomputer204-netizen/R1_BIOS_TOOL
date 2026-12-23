@@ -4695,8 +4695,15 @@ class DmiValueText(QTextEdit):
         menu = QMenu(self)
         copy_action = menu.addAction("Copy")
         copy_action.setEnabled(bool(self.toPlainText()))
-        if menu.exec(self.viewport().mapToGlobal(viewport_pos)) == copy_action:
+        win = self.window()
+        hp_action = None
+        if self is getattr(win, 'dmi_lbl_model', None) and win._hp_bios_available():
+            hp_action = menu.addAction("Download HP BIOS…")
+        action = menu.exec(self.viewport().mapToGlobal(viewport_pos))
+        if action == copy_action:
             self._copy_full_value()
+        elif hp_action is not None and action == hp_action:
+            win.open_hp_bios_downloader()
         menu.deleteLater()
 
     def text(self):
@@ -4867,6 +4874,9 @@ class DmiSerialLabel(DmiValueText):
         hp_partsurfer_act = None
         if portal["key"] == "HP":
             hp_partsurfer_act = menu.addAction("Open HP PartSurfer (partsurfer.hp.com - Paste Serial)")
+        hp_download_act = None
+        if hasattr(self.window(), '_hp_bios_available') and self.window()._hp_bios_available():
+            hp_download_act = menu.addAction("Download HP BIOS…")
         direct_act = menu.addAction(f"Try Direct Serial Lookup ({portal['domain']})")
         asus_laptop_act = None
         if "ASUS" in brand.upper():
@@ -4901,6 +4911,8 @@ class DmiSerialLabel(DmiValueText):
             _launch(f"https://www.google.com/search?q={urllib.parse.quote(query)}", f"Google ({portal['site_domain']})")
         elif hp_partsurfer_act and action == hp_partsurfer_act:
             _launch("https://partsurfer.hp.com/", "HP PartSurfer")
+        elif hp_download_act is not None and action == hp_download_act:
+            win.open_hp_bios_downloader()
         elif action == direct_act:
             _launch(portal["direct_tpl"].format(serial=urllib.parse.quote(text)), portal["name"])
         elif asus_laptop_act and action == asus_laptop_act:
@@ -6220,6 +6232,44 @@ class BiosServiceTool(QMainWindow):
                 "border-radius: 4px;"
                 "padding: 2px 6px;"
             )
+
+    @staticmethod
+    def _hp_file_stamp(filename):
+        if not filename:
+            return None
+        try:
+            path = Path(filename).resolve()
+            st = path.stat()
+            return (path, st.st_size, st.st_mtime_ns, st.st_ino)
+        except OSError:
+            return None
+
+    def _hp_bios_available(self):
+        source = getattr(self, '_hp_dmi_source', None)
+        return bool(source and self.cached_dmi_info is source[1]
+                    and self.staged_dmi_profile is None
+                    and source[1].get('Brand', '').strip().upper() == 'HP'
+                    and self._hp_file_stamp(self.current_bios_file) == source[0])
+
+    def open_hp_bios_downloader(self):
+        if not self._hp_bios_available():
+            QMessageBox.information(self, 'Download HP BIOS', 'Run Extract DMI on the current HP dump first.')
+            return
+        from hp_bios_download import from_dmi, HPError
+        from hp_bios_dialog import HPBiosDialog
+        try:
+            identity = from_dmi(self.cached_dmi_info)
+        except HPError as error:
+            QMessageBox.information(self, 'Download HP BIOS', str(error))
+            return
+        original = self._hp_dmi_source
+        picker = HPBiosDialog(self, identity,
+                              lambda: original is self._hp_dmi_source and self._hp_bios_available())
+        try:
+            picker.exec()
+        finally:
+            picker.cancel()
+            picker.deleteLater()
 
     def open_support_url_with_serial(self, serial: str, url: str, portal_name: str):
         """Copy serial to clipboard, open support portal URL, and log status feedback."""
@@ -8553,13 +8603,23 @@ class BiosServiceTool(QMainWindow):
         self._handle_loading_state(True, "Scanning DMI Metadata...")
         self.progress_signal.emit(30)
 
+        source_path = self.current_bios_file
+        source_stamp = self._hp_file_stamp(source_path)
+        source_regions = self.current_regions_map
+        self._hp_dmi_source = None
+
         def _run_extraction():
             try:
-                info = DMIExtractor.extract_info(self.current_bios_file, self.current_regions_map, self.log_to_terminal)
+                info = DMIExtractor.extract_info(source_path, source_regions, self.log_to_terminal)
                 self.progress_signal.emit(70)
                 
                 if info and isinstance(info, dict):
+                    if source_stamp != self._hp_file_stamp(self.current_bios_file):
+                        self.log_to_terminal("[WARNING] Target changed during DMI extraction; result discarded.")
+                        return
                     self.cached_dmi_info = info
+                    if source_stamp is not None:
+                        self._hp_dmi_source = (source_stamp, info)
                     brand = info.get("Brand", "Unknown")
                     self.log_to_terminal(f"[SUCCESS] Detected Brand: <font color='#ffff00'>{brand}</font>")
                     self.log_to_terminal("[INFO] DMI Information Extracted:")

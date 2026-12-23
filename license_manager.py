@@ -51,28 +51,8 @@ if not os.path.exists(APPDATA_DIR):
     os.makedirs(APPDATA_DIR, exist_ok=True)
 
 # Default embedded sync credentials for client auto-binding
-_XB = bytes([53, 89, 47, 29, 31, 43, 52, 29, 44, 27, 4, 47, 14, 10, 101, 69, 100, 56, 2, 27, 26, 2, 37, 23, 62, 1, 33, 42, 116, 9, 113, 113, 93, 125, 98, 100, 19, 26, 61, 39])
-_XK = b"R1_BIOS_TOOL_2026"
-DEFAULT_CLIENT_SYNC = {
-    "github_token": "".join(chr(b ^ _XK[i % len(_XK)]) for i, b in enumerate(_XB)),
-    "repo": "rscomputer204-netizen/license_keys.txt",
-    "branch": "main",
-    "file_path": "license_keys.txt"
-}
+import activation_client
 
-def get_sync_config():
-    """Loads sync configuration from file or returns defaults."""
-    for path in [CONFIG_FILE, APPDATA_CONFIG_FILE]:
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                    res = DEFAULT_CLIENT_SYNC.copy()
-                    res.update(cfg)
-                    return res
-            except Exception:
-                pass
-    return DEFAULT_CLIENT_SYNC.copy()
 
 
 # ─── Hardware ID (HWID) Engine ─────────────────────────────────────────────
@@ -326,113 +306,7 @@ def fetch_github_keys():
     return [info["original_key"] for info in lic_map.values()]
 
 
-def auto_bind_hwid_on_github(key_str: str, current_hwid: str, max_devices: int):
-    """
-    Auto-binds the current machine's HWID to this license on GitHub.
-    Runs seamlessly when a customer activates for the first time.
-    """
-    cfg = get_sync_config()
-    token = cfg.get("github_token", "").strip()
-    repo = cfg.get("repo", "").strip()
-    branch = cfg.get("branch", "main").strip()
-    file_path = cfg.get("file_path", "license_keys.txt").strip()
 
-    if not token or not repo:
-        return False, "Missing GitHub connection configuration."
-
-    api_url = f"https://api.github.com/repos/{repo}/contents/{file_path}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "R1-BIOS-TOOL-AutoBind",
-        "X-GitHub-Api-Version": "2022-11-28"
-    }
-
-    try:
-        # Step 1: Fetch current content and SHA
-        file_get_url = f"{api_url}?ref={branch}"
-        req = urllib.request.Request(file_get_url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            sha = data.get("sha")
-            raw_content = base64.b64decode(data.get("content", "").replace("\n", "")).decode("utf-8", errors="replace")
-
-        # Step 2: Find and update the line for this key
-        clean_target = normalize_key(key_str)
-        lines = raw_content.splitlines()
-        updated_lines = []
-        found = False
-        company_name = "Customer"
-
-        for line in lines:
-            line_clean = line.strip()
-            if not line_clean or line_clean.startswith("#"):
-                updated_lines.append(line)
-                continue
-
-            parts = line_clean.split("|")
-            line_key = normalize_key(parts[0])
-
-            if line_key == clean_target:
-                found = True
-                issued = parts[1].strip() if len(parts) > 1 else "-"
-                expiry = parts[2].strip() if len(parts) > 2 else "-"
-                company_name = parts[3].strip().replace("_", " ") if len(parts) > 3 else "Customer"
-                note = parts[4].strip() if len(parts) > 4 else ""
-
-                try:
-                    line_max = int(parts[5].strip()) if len(parts) > 5 else max_devices
-                except Exception:
-                    line_max = max_devices
-
-                raw_hwids = parts[6].strip() if len(parts) > 6 else "UNBOUND"
-                if raw_hwids in ("UNBOUND", "NONE", ""):
-                    hwid_list = []
-                elif raw_hwids == "ANY":
-                    hwid_list = ["ANY"]
-                else:
-                    hwid_list = [h.strip() for h in raw_hwids.split(",") if h.strip()]
-
-                # Add this machine's HWID if not already in list
-                if current_hwid not in hwid_list and "ANY" not in hwid_list:
-                    hwid_list.append(current_hwid)
-
-                hwid_str = ",".join(hwid_list) if hwid_list else "UNBOUND"
-                company_field = company_name.replace(" ", "_").replace("|", "_")
-                new_line = f"{parts[0].strip()}|{issued}|{expiry}|{company_field}|{note}|{line_max}|{hwid_str}"
-                updated_lines.append(new_line)
-            else:
-                updated_lines.append(line)
-
-        if not found:
-            return False, "Key was not found on remote server."
-
-        # Step 3: Commit updated content back to GitHub
-        new_full_content = "\n".join(updated_lines) + "\n"
-        b64_new = base64.b64encode(new_full_content.encode("utf-8")).decode("utf-8")
-        commit_msg = f"Auto-bind device {current_hwid} for {company_name}"
-
-        put_data = {
-            "message": commit_msg,
-            "content": b64_new,
-            "branch": branch,
-            "sha": sha
-        }
-
-        put_req = urllib.request.Request(
-            api_url,
-            data=json.dumps(put_data).encode("utf-8"),
-            headers=headers,
-            method="PUT"
-        )
-
-        with urllib.request.urlopen(put_req, timeout=12) as put_resp:
-            res_body = json.loads(put_resp.read().decode("utf-8"))
-            commit_sha = res_body.get("commit", {}).get("sha", "")[:7]
-            return True, f"Device locked successfully! (Commit: {commit_sha})"
-
-    except Exception as e:
-        return False, f"Failed to register device on server: {str(e)}"
 
 
 # ─── Authenticated Local Cache Management (license.dat) ─────────────────────
@@ -535,40 +409,25 @@ def verify_and_activate(key_str: str):
     except Exception:
         return False, "Invalid Expiry Date in Key."
 
-    # Stage 3: Online check against GitHub
-    github_licenses = fetch_github_licenses()
-    if github_licenses is None:
-        return False, "Cannot connect to online verification server. Please check your internet connection."
-
-    remote_match = github_licenses.get(clean_key) or github_licenses.get(key_str.strip())
-    if not remote_match:
-        return False, "Key is not registered in the online database or has been revoked."
-
-    # Stage 4: First-Use Auto-Binding & Device Limiting
-    max_devices = int(remote_match.get("max_devices", 1))
-    registered_hwids = remote_match.get("registered_hwids", [])
-
-    # Case A: Machine is already registered or license is Unlimited (ANY)
-    if current_hwid in registered_hwids or "ANY" in registered_hwids:
-        # Already authorized
-        pass
-
-    # Case B: Free device slot available -> Auto-bind current machine's HWID!
-    elif len(registered_hwids) < max_devices:
-        success, bind_msg = auto_bind_hwid_on_github(key_str, current_hwid, max_devices)
-        if not success:
-            return False, f"Auto-binding failed: {bind_msg}"
-        registered_hwids.append(current_hwid)
-
-    # Case C: All device slots are filled -> Deny access!
-    else:
-        return False, (
-            f"Device Limit Reached!\n\n"
-            f"This license is already registered on {len(registered_hwids)} of {max_devices} allowed device(s):\n"
-            f"Active Device(s): {', '.join(registered_hwids)}\n\n"
-            f"It cannot be activated on this computer (Your HWID: {current_hwid}).\n"
-            f"Please contact support if you need to transfer or reset your license."
-        )
+    # New registrations are performed remotely, atomically, with no desktop writer credential.
+    try:
+        endpoint = activation_client.get_endpoint()
+        if endpoint:
+            remote_match = activation_client.request_license(endpoint, clean_key, current_hwid, bind=True)
+            payload['server_verified'] = True
+        else:
+            # Preserve read-only verification of previously registered legacy installations.
+            entries = fetch_github_licenses()
+            if entries is None:
+                return False, "Cannot reach the GitHub verification service."
+            remote_match = entries.get(clean_key) or entries.get(key_str.strip())
+            known = (remote_match or {}).get('registered_hwids', [])
+            if current_hwid not in known and "ANY" not in known:
+                return False, "Automatic registration service has not been configured by the publisher."
+        registered_hwids = remote_match['registered_hwids']
+        max_devices = int(remote_match['max_devices'])
+    except (activation_client.Denied, activation_client.Unavailable) as exc:
+        return False, str(exc)
 
     # Stage 5: Build enriched payload and save locally
     payload["company"] = remote_match.get("company", "Valued Customer")
@@ -622,6 +481,18 @@ def get_active_license():
     def bg_check():
         global _is_verifying, _verified_payload
         try:
+            if payload.get('server_verified'):
+                try:
+                    endpoint = activation_client.get_endpoint()
+                    if endpoint:
+                        activation_client.request_license(endpoint, normalize_key(payload['original_key']), current_hwid, bind=False)
+                        _verified_payload = payload
+                except activation_client.Denied:
+                    clear_cache()
+                    _verified_payload = None
+                except activation_client.Unavailable:
+                    pass  # Preserve the existing offline cache policy during outages.
+                return
             github_licenses = fetch_github_licenses()
             if github_licenses is not None:
                 orig_key = payload.get("original_key", "")

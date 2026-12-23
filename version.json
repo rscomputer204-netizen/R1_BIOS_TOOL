@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.97",
+    "version": "R1.1.0.98",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated R1 Edtor installer.iss.",
-    "date": "2026-12-14 01:53:10"
+    "changelog": "\u2022 Updated R1 Edtor installer.iss.\n\u2022 Updated R1_BIOS_TOOL.spec.\n\u2022 Updated build.py (def stage_customer_config() [NEW]).\n\u2022 Updated license_manager.py (def fetch_github_keys()).\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Added new module: project-files.sha256",
+    "date": "2026-12-23 23:34:44"
 }

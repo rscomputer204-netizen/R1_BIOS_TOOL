@@ -1,0 +1,11 @@
+# GitHub-backed automatic device registration
+
+The client accepts the same product key. The publisher service reads the license and registers the device in a private GitHub ledger. No customer needs a GitHub account or a publisher token. This service is not hosted by building the installer.
+
+## Publisher deployment checklist
+
+1. Revoke credentials previously shipped. Review the GitHub audit history. Do not reuse keys exposed in public license lists for new registrations; issue fresh keys into a private repository. The service refuses a public repository. Configure the admin license tool to publish there. Preserve authorized existing devices when migrating valid records.
+2. Host the WSGI application `activation_service.app:app` behind a publisher-controlled HTTPS endpoint with a production WSGI server, proxy timeouts, request rate limits and a 1 KiB request limit. Never log request bodies or credentials. Set `R1_LICENSE_REPO` to owner/repository, `R1_LICENSE_BRANCH` to the ledger branch, and `R1_LICENSE_TOKEN` in the host's secret store only. Restrict the token to that repository, with only read metadata and read/write contents. No token is needed for the installer configuration.
+3. Put the ledger at `license_keys.txt` in that branch. Currently supported records have seven fields: key | issued | UTC expiry (YYYY-MM-DD HH:MM:SS) | company | note | positive device limit | UNBOUND, ANY or comma-separated registered device IDs. Six-field renewal records must be normalized by the publisher with the correct device limit (never default to unlimited). Keep private registry entries and the client-side expiry consistent.
+4. Configure the project file `config/activation_service.json` with exactly one field: `endpoint`, the real base HTTPS URL of that service. Do not put tokens in that file. Rebuild the installer after configuring the URL. A missing endpoint preserves read-only checking for already registered legacy clients, but does NOT support first-time auto-binding.
+5. Before shipping, test a fresh authorized key, repeat activation, the device limit, expiry and revocation on a clean Windows installation. Confirm the private ledger changes only once. The local tests use an in-memory ledger, not live GitHub. Do not redistribute previously built binaries that still contain the old publisher token.

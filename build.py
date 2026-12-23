@@ -80,11 +80,57 @@ EXTERNAL_RUNTIME_DIRS = [
     "BGScriptTool",    # Added for BIOS Guard Analysis
     "MCS-Parser",      # Added for additional parsing
     "WORKSPACE",       # User workspace (created at runtime if missing)
-    "config",          # Report and application user settings
     "AutoPatch_Scripts", # AutoPatch scripts, manifest, and deployer
 ]
 
 # ─── HELPERS ──────────────────────────────────────────────────────────────────
+
+def stage_customer_config(project_root, dist_root):
+    """Stage only the public configuration used by the desktop client."""
+    source = os.path.join(project_root, "config")
+    target = os.path.join(dist_root, "config")
+    os.makedirs(target, exist_ok=True)
+    for private_name in ("github_token.json", "key_generator_config.json"):
+        stale = os.path.join(target, private_name)
+        if os.path.isfile(stale):
+            os.remove(stale)  # Staged copy only, never the developer configuration.
+    # Stage only the public URL; never copy credentials or arbitrary extra keys.
+    import json
+    from activation_client import valid_endpoint
+    endpoint_source = os.path.join(source, "activation_service.json")
+    endpoint_target = os.path.join(target, "activation_service.json")
+    if os.path.isfile(endpoint_source):
+        with open(endpoint_source, encoding="utf-8-sig") as stream:
+            public = json.load(stream)
+        if set(public) != {"endpoint"}:
+            raise ValueError("Activation configuration may contain only the public HTTPS endpoint.")
+        with open(endpoint_target, "w", encoding="utf-8") as stream:
+            json.dump({"endpoint": valid_endpoint(public["endpoint"])}, stream)
+    else:
+        if os.path.isfile(endpoint_target):
+            os.remove(endpoint_target)
+        print("  [WARNING] No publisher activation URL configured: new-device activation is not release-ready.")
+    for name in ("report_settings.json", "requirements.json"):
+        shutil.copy2(os.path.join(source, name), os.path.join(target, name))
+
+
+def check_customer_license_defaults(project_root):
+    """Do not build a distributable that reconstructs a publisher token on the client."""
+    import ast
+    with open(os.path.join(project_root, "license_manager.py"), encoding="utf-8-sig") as stream:
+        tree = ast.parse(stream.read())
+    for assignment in tree.body:
+        if not isinstance(assignment, ast.Assign):
+            continue
+        if not any(isinstance(target, ast.Name) and target.id == "DEFAULT_CLIENT_SYNC" for target in assignment.targets):
+            continue
+        if not isinstance(assignment.value, ast.Dict):
+            raise RuntimeError("Review the customer license default configuration before packaging.")
+        for key, value in zip(assignment.value.keys, assignment.value.values):
+            if isinstance(key, ast.Constant) and key.value == "github_token":
+                if not isinstance(value, ast.Constant) or value.value not in (None, ""):
+                    raise RuntimeError("Customer license defaults contain a publisher credential; a token-free activation flow is required.")
+
 
 def safe_win_path(p):
     abs_p = os.path.abspath(p)
@@ -298,7 +344,7 @@ def get_all_modules(root_dir='.'):
         'assets', 'translations', 'BIOSUtilities', 'external',
         'Firmware_Repository', 'ME Analyzer', 'ME Analyzer_OLD',
         'ME_Analyzer_LATEST', 'WORKSPACE', 'REPAIRED_BIOS', 'DIAG_WORKSPACE',
-        'TESTING_AREA', 'scratch',
+        'TESTING_AREA', 'scratch', 'activation_service',
     }
     
     for dirpath, dirnames, filenames in os.walk(root_dir):
@@ -402,6 +448,8 @@ for ext_dir in EXTERNAL_RUNTIME_DIRS:
     else:
         print(f"  [!] Skipping {ext_dir} - not found locally.")
 
+stage_customer_config(_app_root, dist_app_dir)
+
 # Copy essential XML templates to TESTING_AREA in dist
 dist_testing_area = os.path.join(dist_app_dir, "TESTING_AREA")
 os.makedirs(dist_testing_area, exist_ok=True)
@@ -419,7 +467,14 @@ ISS_SCRIPT      = os.path.join(_app_root, "R1 Edtor installer.iss")
 INSTALLER_NAME  = "R1 Edtor installer"
 INSTALLER_OUT   = os.path.join(_app_root, DIST_DIR, f"{INSTALLER_NAME}.exe")
 
+try:
+    check_customer_license_defaults(_app_root)
+except RuntimeError as exc:
+    print(f"  [FAIL] Installer not created: {exc}")
+    sys.exit(2)
+
 iscc_path = find_iscc()
+installer_created = False
 
 if not iscc_path:
     print("  [!] WARNING: Inno Setup (ISCC.exe) not found on this machine.")
@@ -443,15 +498,12 @@ else:
 
     iss_result = subprocess.run(iss_cmd, cwd=_app_root)
 
-    if iss_result.returncode == 0:
-        size_mb = 0
-        if os.path.isfile(INSTALLER_OUT):
-            size_mb = os.path.getsize(INSTALLER_OUT) / (1024 * 1024)
-        print(f"\n  [OK] Installer created successfully!")
-        print(f"  [OK] Location : dist\\{INSTALLER_NAME}.exe  ({size_mb:.1f} MB)")
-    else:
-        print(f"\n  [FAIL] Inno Setup packaging failed with exit code {iss_result.returncode}.")
-        print("         Check the .iss script or re-run 'py build.py' after fixing the issue.")
+    if iss_result.returncode != 0 or not os.path.isfile(INSTALLER_OUT):
+        print(f"  [FAIL] Installer not created (Inno Setup exit code {iss_result.returncode}).")
+        sys.exit(iss_result.returncode or 1)
+    installer_created = True
+    size_mb = os.path.getsize(INSTALLER_OUT) / (1024 * 1024)
+    print(f"  [OK] Installer created: {INSTALLER_OUT} ({size_mb:.1f} MB)")
 
 # ─── DONE ─────────────────────────────────────────────────────────────────────
 
@@ -460,9 +512,9 @@ print(f"""
   Step 1/4  [OK]  Main Application compiled
   Step 2/4  [OK]  pyrunner.exe compiled
   Step 3/4  [OK]  External runtime directories copied
-  Step 4/4  {'  [OK]  Installer created -> dist\\' + INSTALLER_NAME + '.exe' if iscc_path else '  [!]   Inno Setup not found - installer skipped'}
+  Step 4/4  {'[OK] Installer created' if installer_created else '[!] Installer packaging skipped'}
 
   > Compiled app  : dist/{APP_NAME}/
-  > EXE installer : dist/{INSTALLER_NAME}.exe
+  > EXE installer : {INSTALLER_OUT if installer_created else '(not created)'}
   > Run the app   : dist/{APP_NAME}/{APP_NAME}.exe
 """)
