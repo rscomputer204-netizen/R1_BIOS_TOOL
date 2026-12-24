@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.98",
+    "version": "R1.1.0.99",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated R1 Edtor installer.iss.\n\u2022 Updated R1_BIOS_TOOL.spec.\n\u2022 Updated build.py (def stage_customer_config() [NEW]).\n\u2022 Updated license_manager.py (def fetch_github_keys()).\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Added new module: project-files.sha256",
-    "date": "2026-12-23 23:34:44"
+    "changelog": "\u2022 dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 extractor_dialog.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated hp_bios_dialog.py (def _label() [NEW]).\n\u2022 Updated hp_bios_download.py (def HPError()).\n\u2022 main: added 2s background tools maintenance.\n\u2022 Added new module: dell_bios_download.py",
+    "date": "2026-12-24 16:18:46"
 }

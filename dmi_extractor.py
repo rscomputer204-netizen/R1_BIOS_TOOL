@@ -1082,6 +1082,13 @@ class DMIExtractor:
                 if log_cb: log_cb("[INFO] Performing deep scan for DMI labels...")
                 DMIExtractor._extract_generic(content, results)
 
+            if brand == 'Dell':
+                from dell_bios_download import capture_lookup_identity
+                capture_lookup_identity(content, results)
+            elif brand == 'Lenovo':
+                from lenovo_bios_download import capture_lookup_identity
+                capture_lookup_identity(content, results)
+
             # Post-processing: Clean up cross-brand false positives
             if brand == "ASUS":
                 results["Details"].pop("Feature Byte", None)

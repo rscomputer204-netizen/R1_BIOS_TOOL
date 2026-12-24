@@ -4696,14 +4696,17 @@ class DmiValueText(QTextEdit):
         copy_action = menu.addAction("Copy")
         copy_action.setEnabled(bool(self.toPlainText()))
         win = self.window()
-        hp_action = None
-        if self is getattr(win, 'dmi_lbl_model', None) and win._hp_bios_available():
-            hp_action = menu.addAction("Download HP BIOS…")
+        download_action = None
+        if self is getattr(win, 'dmi_lbl_model', None):
+            for brand in ('HP', 'Dell', 'Lenovo'):
+                if win._bios_available(brand):
+                    download_action = menu.addAction(f'Download {brand} BIOS…')
+                    break
         action = menu.exec(self.viewport().mapToGlobal(viewport_pos))
         if action == copy_action:
             self._copy_full_value()
-        elif hp_action is not None and action == hp_action:
-            win.open_hp_bios_downloader()
+        elif download_action is not None and action == download_action:
+            win.open_bios_downloader(brand)
         menu.deleteLater()
 
     def text(self):
@@ -4800,7 +4803,7 @@ class DmiSerialLabel(DmiValueText):
         if is_valid:
             portal_name, _ = self.get_brand_portal_info()
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip(f"Double-click to open {portal_name} (Serial copied to clipboard; paste with Ctrl+V)\nRight-click for Google/PartSurfer/Direct options")
+            self.setToolTip(f"Double-click to open {portal_name} (Serial copied to clipboard; paste with Ctrl+V)\nRight-click for copy and support options")
             self.setStyleSheet("""
                 QTextEdit#DmiSerialLabel {
                     color: #4cd3e3;
@@ -4870,18 +4873,19 @@ class DmiSerialLabel(DmiValueText):
         model = self.get_current_model()
         copy_act = menu.addAction(f"Copy Serial ({text})")
         portal_act = menu.addAction(f"Open {portal['name']} ({portal['domain']} - Paste Serial)")
-        google_site_act = menu.addAction(f"Find Official {portal['key']} BIOS via Google (No Block)")
-        hp_partsurfer_act = None
+        hp_partsurfer_act = download_act = None
+        vendor = {'HP': 'HP', 'DELL': 'Dell', 'LENOVO': 'Lenovo'}.get(portal['key'])
+        google_site_act = direct_act = asus_laptop_act = google_act = None
         if portal["key"] == "HP":
             hp_partsurfer_act = menu.addAction("Open HP PartSurfer (partsurfer.hp.com - Paste Serial)")
-        hp_download_act = None
-        if hasattr(self.window(), '_hp_bios_available') and self.window()._hp_bios_available():
-            hp_download_act = menu.addAction("Download HP BIOS…")
-        direct_act = menu.addAction(f"Try Direct Serial Lookup ({portal['domain']})")
-        asus_laptop_act = None
-        if "ASUS" in brand.upper():
-            asus_laptop_act = menu.addAction("Open ASUS Laptop Support (id=155)")
-        google_act = menu.addAction("Search BIOS / Drivers on Google (All Sites)")
+        if vendor and hasattr(self.window(), '_bios_available') and self.window()._bios_available(vendor):
+            download_act = menu.addAction(f'Download {vendor} BIOS…')
+        if portal['key'] != 'HP':
+            google_site_act = menu.addAction(f"Find Official {portal['key']} BIOS via Google (No Block)")
+            direct_act = menu.addAction(f"Try Direct Serial Lookup ({portal['domain']})")
+            if "ASUS" in brand.upper():
+                asus_laptop_act = menu.addAction("Open ASUS Laptop Support (id=155)")
+            google_act = menu.addAction("Search BIOS / Drivers on Google (All Sites)")
 
         action = menu.exec(self.viewport().mapToGlobal(pos))
         menu.deleteLater()
@@ -4911,8 +4915,8 @@ class DmiSerialLabel(DmiValueText):
             _launch(f"https://www.google.com/search?q={urllib.parse.quote(query)}", f"Google ({portal['site_domain']})")
         elif hp_partsurfer_act and action == hp_partsurfer_act:
             _launch("https://partsurfer.hp.com/", "HP PartSurfer")
-        elif hp_download_act is not None and action == hp_download_act:
-            win.open_hp_bios_downloader()
+        elif download_act is not None and action == download_act:
+            win.open_bios_downloader(vendor)
         elif action == direct_act:
             _launch(portal["direct_tpl"].format(serial=urllib.parse.quote(text)), portal["name"])
         elif asus_laptop_act and action == asus_laptop_act:
@@ -6234,7 +6238,7 @@ class BiosServiceTool(QMainWindow):
             )
 
     @staticmethod
-    def _hp_file_stamp(filename):
+    def _bios_file_stamp(filename):
         if not filename:
             return None
         try:
@@ -6244,27 +6248,30 @@ class BiosServiceTool(QMainWindow):
         except OSError:
             return None
 
-    def _hp_bios_available(self):
-        source = getattr(self, '_hp_dmi_source', None)
+    def _bios_available(self, brand):
+        source = getattr(self, '_bios_dmi_source', None)
         return bool(source and self.cached_dmi_info is source[1]
                     and self.staged_dmi_profile is None
-                    and source[1].get('Brand', '').strip().upper() == 'HP'
-                    and self._hp_file_stamp(self.current_bios_file) == source[0])
+                    and source[1].get('Brand', '').strip().upper() == brand.upper()
+                    and self._bios_file_stamp(self.current_bios_file) == source[0])
 
-    def open_hp_bios_downloader(self):
-        if not self._hp_bios_available():
-            QMessageBox.information(self, 'Download HP BIOS', 'Run Extract DMI on the current HP dump first.')
+    def open_bios_downloader(self, brand):
+        title = f'Download {brand} BIOS'
+        if not self._bios_available(brand):
+            QMessageBox.information(self, title, f'Run Extract DMI on the current {brand} dump first.')
             return
-        from hp_bios_download import from_dmi, HPError
+        from hp_bios_download import provider_for
+        provider = provider_for(brand)
         from hp_bios_dialog import HPBiosDialog
         try:
-            identity = from_dmi(self.cached_dmi_info)
-        except HPError as error:
-            QMessageBox.information(self, 'Download HP BIOS', str(error))
+            identity = provider.from_dmi(self.cached_dmi_info)
+        except ValueError as error:
+            QMessageBox.information(self, title, str(error))
             return
-        original = self._hp_dmi_source
+        original = self._bios_dmi_source
         picker = HPBiosDialog(self, identity,
-                              lambda: original is self._hp_dmi_source and self._hp_bios_available())
+                              lambda: original is self._bios_dmi_source and self._bios_available(brand),
+                              brand=brand)
         try:
             picker.exec()
         finally:
@@ -8406,7 +8413,7 @@ class BiosServiceTool(QMainWindow):
 
     def run_bios_rg_exe(self):
         """New V1 Pipeline for extracting and replacing BIOS region from vendor EXEs."""
-        from extractor_dialog import ExtractorDropDialog
+        from extractor_dialog import HpRgExtractorDialog
         from rg_engine.extractor import extract_bios_package, list_extracted_files
         from rg_engine.ui import ExtractedFileListDialog
         from rg_engine.validator import validate_and_trim
@@ -8421,19 +8428,21 @@ class BiosServiceTool(QMainWindow):
             if os.path.isdir(bios_dir):
                 init_dir = bios_dir
 
-        dialog = ExtractorDropDialog(
-            title="BIOS RG .EXE EXTRACTOR",
-            subtitle="Drop an Official BIOS Update Package (.exe)",
-            accepted_exts=[".exe"],
-            initial_dir=init_dir,
-            parent=self
-        )
-
-        if dialog.exec() != QDialog.Accepted or not dialog.selected_file:
-            self.log_to_terminal("[INFO] BIOS RG .EXE cancelled.")
-            return
-
-        exe_path = dialog.selected_file
+        displayed = self.dmi_lbl_brand.text().strip().upper()
+        fallback = {'LENOVO': 'Lenovo', 'DELL': 'Dell'}.get(displayed, 'HP')
+        brand = next((b for b in ('HP', 'Dell', 'Lenovo') if self._bios_available(b)), fallback)
+        dialog = HpRgExtractorDialog(parent=self, initial_dir=init_dir, brand=brand)
+        try:
+            if dialog.exec() != QDialog.Accepted or not dialog.selected_file:
+                self.log_to_terminal("[INFO] BIOS RG .EXE cancelled.")
+                return
+            exe_path = dialog.selected_file
+            package = dialog.auto_package
+            workspace = dialog.auto_workspace
+            dialog.auto_workspace = None
+            source = dialog.auto_source if package else None
+        finally:
+            dialog.deleteLater()
         self.is_task_running = True
         self._handle_loading_state(True, "Extracting Package...")
         self.progress_signal.emit(10)
@@ -8450,6 +8459,14 @@ class BiosServiceTool(QMainWindow):
                 self.progress_signal.emit(35)
 
                 # Step 2: Extract Official Vendor Package
+                if package:
+                    import hashlib
+                    if not self._bios_available(brand) or self._bios_dmi_source is not source:
+                        raise ValueError('BIOS target changed. Run Extract DMI again.')
+                    with open(exe_path, 'rb') as stream:
+                        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                    if digest != package.digest:
+                        raise ValueError('BIOS package changed after verification. Download it again.')
                 self.log_to_terminal(f"[ACTION] Step 2: Extracting Official Package: {os.path.basename(exe_path)}")
                 dest_dir = extract_bios_package(exe_path, log_callback=self.log_to_terminal)
                 self.progress_signal.emit(50)
@@ -8458,24 +8475,28 @@ class BiosServiceTool(QMainWindow):
                 extracted_files = list_extracted_files(dest_dir, log_callback=self.log_to_terminal)
                 
                 if not extracted_files:
-                    self.log_to_terminal("[ERROR] No files were extracted. Unsupported package.")
-                    return
+                    raise ValueError('No files were extracted. Unsupported package.')
                 
                 self.progress_signal.emit(60)
                 self.log_to_terminal("Waiting For User Selection...")
                 
                 # Use a proper Signal to send the file list safely to the main thread.
-                self.rg_exe_files_ready.emit(extracted_files)
+                # The extracted files live beside the EXE; keep their workspace through selection.
+                self.rg_exe_files_ready.emit((extracted_files, workspace, source))
 
             except Exception as e:
+                if workspace:
+                    workspace.cleanup()
+                self.is_task_running = False
                 self.log_to_terminal(f"[ERROR] Exception during BIOS RG .EXE extraction: {str(e)}")
                 QMetaObject.invokeMethod(self, "initiate_loader_stop", Qt.ConnectionType.QueuedConnection, Q_ARG(int, 2000))
 
         threading.Thread(target=_run_pipeline, daemon=True).start()
 
     @Slot(object)
-    def _show_rg_exe_selection_dialog(self, extracted_files):
+    def _show_rg_exe_selection_dialog(self, result):
         from rg_engine.ui import ExtractedFileListDialog
+        extracted_files, workspace, source = result
         
         target_size = 0
         if hasattr(self, 'current_regions_map') and self.current_regions_map:
@@ -8486,6 +8507,9 @@ class BiosServiceTool(QMainWindow):
         dialog = ExtractedFileListDialog(extracted_files, original_bios_path=self.current_bios_file, target_bios_size=target_size, parent=self)
         if dialog.exec() != QDialog.Accepted or not dialog.selected_file:
             self.log_to_terminal("[INFO] User cancelled file selection.")
+            if workspace:
+                workspace.cleanup()
+            self.is_task_running = False
             self.initiate_loader_stop(0)
             return
             
@@ -8496,6 +8520,8 @@ class BiosServiceTool(QMainWindow):
         def _run_validation_and_replace():
             from all_rg_clean_engine import perform_bios_rg_exe_with_fit, decompile_backup_bios_with_fit
             try:
+                if source and (not self._bios_available(source[1]['Brand']) or self._bios_dmi_source is not source):
+                    raise ValueError('BIOS target changed. Run Extract DMI again.')
                 decomp_ctx = getattr(self, "_pending_decomp_ctx", None)
                 if not decomp_ctx:
                     decomp_ctx = decompile_backup_bios_with_fit(self.current_bios_file, log_cb=self.log_to_terminal)
@@ -8546,6 +8572,8 @@ class BiosServiceTool(QMainWindow):
             except Exception as e:
                 self.log_to_terminal(f"[ERROR] Exception during BIOS RG replacement: {str(e)}")
             finally:
+                if workspace:
+                    workspace.cleanup()
                 self.is_task_running = False
                 QMetaObject.invokeMethod(self, "initiate_loader_stop", Qt.ConnectionType.QueuedConnection, Q_ARG(int, 1000))
 
@@ -8604,9 +8632,9 @@ class BiosServiceTool(QMainWindow):
         self.progress_signal.emit(30)
 
         source_path = self.current_bios_file
-        source_stamp = self._hp_file_stamp(source_path)
+        source_stamp = self._bios_file_stamp(source_path)
         source_regions = self.current_regions_map
-        self._hp_dmi_source = None
+        self._bios_dmi_source = None
 
         def _run_extraction():
             try:
@@ -8614,12 +8642,12 @@ class BiosServiceTool(QMainWindow):
                 self.progress_signal.emit(70)
                 
                 if info and isinstance(info, dict):
-                    if source_stamp != self._hp_file_stamp(self.current_bios_file):
+                    if source_stamp != self._bios_file_stamp(self.current_bios_file):
                         self.log_to_terminal("[WARNING] Target changed during DMI extraction; result discarded.")
                         return
                     self.cached_dmi_info = info
                     if source_stamp is not None:
-                        self._hp_dmi_source = (source_stamp, info)
+                        self._bios_dmi_source = (source_stamp, info)
                     brand = info.get("Brand", "Unknown")
                     self.log_to_terminal(f"[SUCCESS] Detected Brand: <font color='#ffff00'>{brand}</font>")
                     self.log_to_terminal("[INFO] DMI Information Extracted:")

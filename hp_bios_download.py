@@ -19,6 +19,18 @@ class HPError(ValueError):
     pass
 
 
+def provider_for(brand):
+    if brand == 'Lenovo':
+        import lenovo_bios_download as provider
+    elif brand == 'Dell':
+        import dell_bios_download as provider
+    elif brand == 'HP':
+        import hp_bios_download as provider
+    else:
+        raise ValueError('Unsupported BIOS vendor.')
+    return provider
+
+
 @dataclass(frozen=True)
 class Identity:
     board: str
@@ -39,6 +51,13 @@ class Package:
 
 def _normalized(value):
     return ' '.join(str(value or '').split()).casefold()
+
+
+def _model_key(value):
+    # DMI often omits HP's trailing marketing label. Keep every identity token
+    # (generation, x360, form factor, etc.); do not use a substring/fuzzy match.
+    name = _normalized(value)
+    return name.removesuffix(' notebook pc')
 
 
 def from_dmi(info):
@@ -80,11 +99,15 @@ def _windows_tool(relative):
     return str(Path(os.environ['SystemRoot']) / 'System32' / relative)
 
 
-def _catalog(url):
+def _catalog(url, *, brand="HP", expected_size=None, expected_hash=None):
     with _open(url) as response:
         raw = response.read((16 << 20) + 1)
+    if expected_size is not None and len(raw) != expected_size:
+        raise HPError(f'{brand} catalog size mismatch.')
+    if expected_hash is not None and hashlib.sha256(raw).hexdigest() != expected_hash:
+        raise HPError(f'{brand} catalog SHA-256 mismatch.')
     if not 48 <= len(raw) <= (16 << 20) or raw[:4] != b'MSCF' or struct.unpack_from('<H', raw, 28)[0] != 1:
-        raise HPError('Invalid HP catalog cabinet.')
+        raise HPError(f'Invalid {brand} catalog cabinet.')
     offset = struct.unpack_from('<I', raw, 16)[0]
     if offset > len(raw) - 4:
         raise HPError('Invalid cabinet directory.')
@@ -98,18 +121,19 @@ def _catalog(url):
         subprocess.run([_windows_tool('expand.exe'), str(cab), str(xml)], check=True,
                        capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
         if xml.stat().st_size != length:
-            raise HPError('HP reference file is incomplete.')
+            raise HPError(f'{brand} reference file is incomplete.')
         return ET.parse(xml).getroot()
 
 
 def resolve_platform(root, identity):
     matches = {}
+    model_key = _model_key(identity.model)
     for item in root.findall('Platform'):
         board = _normalized(item.findtext('SystemID'))
         if not re.fullmatch('[0-9a-f]{4}', board) or (identity.board and identity.board != board):
             continue
         models = [n.text.strip() for n in item.findall('ProductName') if n.text]
-        if identity.model and identity.model not in {_normalized(name) for name in models}:
+        if identity.model and model_key not in {_model_key(name) for name in models}:
             continue
         names, references = matches.setdefault(board, (set(), set()))
         names.update(models)
@@ -127,8 +151,13 @@ def resolve_platform(root, identity):
             build = os_node.findtext('OSBuildId') or '0'
             if build.isdecimal():
                 references.add((int(build), f'{REFERENCE}/{board}/{board}_{arch}_{version}.{release}.cab'))
-    if len(matches) != 1:
-        raise HPError('No single exact HP platform match. Check the model and System ID; no download was started.')
+    if not matches:
+        raise HPError(f'No HP catalog entry matches model: {identity.model or "not found"}; '
+                      f'System ID: {identity.board.upper() or "not found"}. Check these against the target PC.')
+    if len(matches) > 1:
+        candidates = ', '.join(sorted(key.upper() for key in matches))
+        raise HPError(f'This model matches several HP boards ({candidates}). '
+                      'A verified System ID is required; no package was selected.')
     board, (names, refs) = next(iter(matches.items()))
     return board, sorted(names), [url for _, url in sorted(refs, reverse=True)]
 
@@ -175,20 +204,31 @@ def search(identity, cancelled=lambda: False):
     raise HPError(last_error)
 
 
-def _verify_publisher(path):
+def _verify_publisher(path, brand='HP'):
+    publisher = {
+        'HP': r'HP Inc\.?|Hewlett-Packard Company',
+        'Dell': r'Dell Technologies Inc\.?|Dell Inc\.?',
+        'Lenovo': r'Lenovo',
+    }[brand]
     command = ("$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:R1_HP_FILE; "
                "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch "
-               "'(?:^|,\\s*)O=(HP Inc\\.?|Hewlett-Packard Company)(?:,|$)') { exit 1 }; exit 0")
+               "'(?:^|,\\s*)O=(" + publisher + ")(?:,|$)') { exit 1 }; exit 0")
     result = subprocess.run([_windows_tool('WindowsPowerShell/v1.0/powershell.exe'), '-NoProfile',
                              '-NoLogo', '-NonInteractive', '-Command', command], capture_output=True,
                             timeout=120, env={**os.environ, 'R1_HP_FILE': str(path)},
                             creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
-        raise HPError('Windows could not verify a valid HP publisher signature. Package discarded.')
+        raise HPError(f'Windows could not verify a valid {brand} publisher signature. Package discarded.')
 
 
 def download(package, folder, cancelled=lambda: False, progress=lambda value: None):
-    destination = Path(folder) / (package.number + '.exe')
+    return _download_verified(package, folder, cancelled, progress, 'HP', package.number + '.exe')
+
+
+def _download_verified(package, folder, cancelled, progress, brand, filename):
+    if cancelled():
+        raise HPError('Download cancelled.')
+    destination = Path(folder) / filename
     if destination.exists():
         raise HPError('The package already exists in this folder; nothing was replaced.')
     temporary = None
@@ -216,12 +256,14 @@ def download(package, folder, cancelled=lambda: False, progress=lambda value: No
                         last_percent = percent
             if size != package.size or digest.hexdigest() != package.digest:
                 raise HPError('File size or SHA-256 mismatch. Package discarded.')
-        _verify_publisher(temporary)
+        if cancelled():
+            raise HPError('Download cancelled.')
+        _verify_publisher(temporary, brand)
         if cancelled():
             raise HPError('Download cancelled.')
         # On Windows rename fails if the destination exists (also covers concurrent downloads).
         if os.name != 'nt':
-            raise HPError('HP package publishing requires Windows.')
+            raise HPError(f'{brand} package publishing requires Windows.')
         temporary.rename(destination)
         return destination
     finally:

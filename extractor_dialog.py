@@ -7,14 +7,17 @@ Clean, professional interface with robust drag-and-drop support on Windows.
 """
 
 import os
+from queue import Empty, SimpleQueue
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QWidget, QGraphicsDropShadowEffect, QSizePolicy, QFileDialog
+    QWidget, QGraphicsDropShadowEffect, QSizePolicy, QFileDialog, QProgressBar
 )
-from PySide6.QtCore import Qt, QMimeData, Signal
+from PySide6.QtCore import Qt, QMimeData, Signal, QTimer, QSize
 from PySide6.QtGui import (
     QDragEnterEvent, QDragMoveEvent, QDropEvent, QColor, QFont,
-    QPainter, QPen, QBrush, QPainterPath, QLinearGradient
+    QPainter, QPen, QBrush, QPainterPath, QLinearGradient, QIcon, QPixmap
 )
 
 
@@ -299,6 +302,7 @@ class ExtractorDropDialog(QDialog):
         self.drop_zone = DropZone(accepted_exts=self._accepted_exts)
         self.drop_zone.file_dropped.connect(self._on_file_received)
         self.drop_zone.clicked_browse.connect(self._browse_file)
+        self._add_source_options(card_layout)
         card_layout.addWidget(self.drop_zone)
         
         # ── SELECTED FILE LABEL ──
@@ -361,6 +365,9 @@ class ExtractorDropDialog(QDialog):
         card_layout.addLayout(btn_row)
         
         outer.addWidget(card)
+
+    def _add_source_options(self, layout):
+        """Optional source controls for specialized extractors."""
         
     def _apply_shadow(self):
         shadow = QGraphicsDropShadowEffect(self)
@@ -490,3 +497,232 @@ class ExtractorDropDialog(QDialog):
     def mouseMoveEvent(self, event):
         if event.buttons() == Qt.MouseButton.LeftButton and hasattr(self, '_drag_pos'):
             self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+
+def _fetch_latest_bios(provider, brand, identity, stop, messages):
+    """No Qt objects on the worker. The result owns its private workspace."""
+    workspace = None
+    try:
+        board, _, packages = provider.search(identity, stop.is_set)
+        if stop.is_set():
+            return
+        # Use the same ordering as the version picker, never a superseded fallback.
+        if not packages or packages[0].older:
+            raise ValueError(f'No single current BIOS confirmed by {brand}. Choose a file manually.')
+        package = packages[0]
+        version = package.version or package.number
+        messages.put(('status', f'{brand} {board}  ·  {version}  ·  {package.size / 1048576:.1f} MiB'))
+        workspace = TemporaryDirectory(prefix=f'r1-{brand.lower()}-rg-', ignore_cleanup_errors=True)
+        path = provider.download(package, workspace.name, stop.is_set,
+                           lambda value: messages.put(('progress', value)))
+        if not stop.is_set():
+            messages.put(('ready', (workspace, path, package, board)))
+            workspace = None
+    except Exception as error:
+        messages.put(('error', str(error)))
+    finally:
+        if workspace is not None:
+            workspace.cleanup()
+
+
+class HpRgExtractorDialog(ExtractorDropDialog):
+    """Manual EXE picker with an opt-in, verified OEM catalog source."""
+
+    def __init__(self, parent, initial_dir, *, brand='HP'):
+        self.brand = brand
+        from hp_bios_download import provider_for
+        self.provider = provider_for(brand)
+        self._stop = None
+        self.auto_source = None
+        self.auto_workspace = None
+        self.auto_package = None
+        super().__init__(title='BIOS RG .EXE EXTRACTOR',
+                         subtitle=f'Choose the latest BIOS from {brand} or use a local update package.',
+                         accepted_exts=['.exe'], initial_dir=initial_dir, parent=parent)
+        self._timer = QTimer(self)
+        self._timer.setInterval(80)
+        self._timer.timeout.connect(self._poll)
+        self.finished.connect(self._finished)
+        self._idle()
+
+    def _add_source_options(self, layout):
+        self.drop_zone.setMinimumHeight(116)
+        block = QVBoxLayout()
+        block.setSpacing(7)
+        self.auto_btn = QPushButton('AUTO LOAD LATEST')
+        self.auto_btn.setAutoDefault(False)
+        self.auto_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.auto_btn.setMinimumHeight(84)
+        self.auto_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        icon = QPixmap()
+        icon.loadFromData(b'''<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 32 32">
+            <path d="M16 3v16m-7-7 7 7 7-7M4 20v5q0 3 3 3h18q3 0 3-3v-5"
+                  fill="none" stroke="#052332" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>''', 'SVG')
+        self._download_icon = QIcon(icon)
+        self.auto_btn.setIconSize(QSize(26, 26))
+        self.auto_btn.setIcon(self._download_icon)
+        self.auto_btn.setStyleSheet('''
+            QPushButton {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #56f3dd, stop:1 #36bdf9);
+                color: #052332; border: 2px solid #78eafa; border-radius: 13px;
+                font-family: 'Segoe UI'; font-size: 18px; font-weight: 800; letter-spacing: 1px;
+            }
+            QPushButton:hover { background: #80f5f0; border-color: #c0fffb; }
+            QPushButton:focus { border-color: white; }
+            QPushButton:pressed { background: #28bcd0; }
+            QPushButton:disabled { background: #132b3b; color: #96c7d7; border-color: #28536b; }
+        ''')
+        self.auto_btn.clicked.connect(self._toggle_auto)
+        block.addWidget(self.auto_btn)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        block.addWidget(self.status)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(5)
+        self.bar.setStyleSheet('''
+            QProgressBar { background: #203144; border: none; border-radius: 2px; }
+            QProgressBar::chunk { background: #22d3ee; border-radius: 2px; }
+        ''')
+        self.bar.hide()
+        block.addWidget(self.bar)
+        layout.addLayout(block)
+
+        divider = QHBoxLayout()
+        divider.setSpacing(12)
+        for side in ('left', 'right'):
+            line = QWidget()
+            line.setFixedHeight(1)
+            line.setStyleSheet('background: #28354a;')
+            divider.addWidget(line, 1)
+            if side == 'left':
+                manual = QLabel('OR USE A LOCAL FILE')
+                manual.setStyleSheet('color: #91a4bd; font-size: 10px; font-weight: 700; letter-spacing: 1px;')
+                divider.addWidget(manual)
+        layout.addLayout(divider)
+
+    def _message(self, text, color='#a6b9ce'):
+        self.status.setStyleSheet(f'color: {color}; font-size: 12px; background: transparent;')
+        self.status.setText(text)
+
+    def _idle(self):
+        available = self.parent()._bios_available(self.brand)
+        self.auto_btn.setEnabled(available)
+        self.auto_btn.setText('AUTO LOAD LATEST')
+        self.auto_btn.setIcon(self._download_icon)
+        self._message(f'Downloads and verifies the latest official {self.brand} BIOS.' if available else
+                      f'Run Extract DMI on the current {self.brand} dump to enable Auto Load.')
+
+    def _current(self):
+        win = self.parent()
+        return win._bios_available(self.brand) and win._bios_dmi_source is self.auto_source
+
+    def _stop_job(self):
+        if self._stop is not None:
+            self._stop.set()
+            self._stop = None
+            self._timer.stop()
+            self._messages = None
+            self.bar.hide()
+            self.auto_btn.setText('AUTO LOAD LATEST')
+            self.auto_btn.setIcon(self._download_icon)
+            self.extract_btn.setEnabled(bool(self.selected_file))
+            self._apply_extract_btn_style(bool(self.selected_file))
+
+    def _finished(self, result):
+        self._stop_job()
+        if result != QDialog.Accepted and self.auto_workspace:
+            self.auto_workspace.cleanup()
+            self.auto_workspace = None
+
+    def _toggle_auto(self):
+        if self._stop is not None:
+            self._stop_job()
+            self._idle()
+            return
+        win = self.parent()
+        if not win._bios_available(self.brand):
+            self._idle()
+            return
+        self.auto_source = win._bios_dmi_source
+        try:
+            identity = self.provider.from_dmi(self.auto_source[1])
+        except ValueError as error:
+            self._message(str(error), '#ffad91')
+            return
+        self._messages = SimpleQueue()
+        self._stop = Event()
+        self.auto_btn.setIcon(QIcon())
+        self.auto_btn.setText('STOP AUTO LOAD')
+        self.extract_btn.setEnabled(False)
+        self._apply_extract_btn_style(False)
+        self._message(f'Checking the {self.brand} catalog…')
+        self.bar.setRange(0, 0)
+        self.bar.show()
+        self._timer.start()
+        Thread(target=_fetch_latest_bios,
+               args=(self.provider, self.brand, identity, self._stop, self._messages),
+               name=f'r1-{self.brand.lower()}-auto-load', daemon=True).start()
+
+    def _poll(self):
+        if not self._current():
+            self._stop_job()
+            self._idle()
+            return
+        while self._stop is not None:
+            try:
+                kind, value = self._messages.get_nowait()
+            except Empty:
+                return
+            if kind == 'status':
+                self._release = value
+                self._message(f'{value}\nDownloading from {self.brand}…')
+            elif kind == 'progress':
+                self.bar.setRange(0, 100)
+                self.bar.setValue(value)
+                stage = f'Downloading  {value}%' if value < 100 else f'Verifying file and {self.brand} signature…'
+                self._message(f'{self._release}\n{stage}')
+            elif kind == 'error':
+                self._stop_job()
+                self._message(value, '#ffad91')
+            elif kind == 'ready':
+                self._stop_job()
+                workspace, path, package, board = value
+                if not path.is_file():
+                    workspace.cleanup()
+                    self._message('Package unavailable. Retry Auto Load.', '#ffad91')
+                    return
+                self.auto_workspace = workspace
+                self.auto_package = package
+                super()._on_file_received(str(path))
+                self.auto_btn.setIcon(QIcon())
+                self.auto_btn.setText(f'{self.brand.upper()} BIOS LOADED')
+                self.auto_btn.setEnabled(False)
+                self._message(f'{self.brand} {board}  ·  {package.version or package.number}\nVerified  ·  {package.date}', '#63e7bd')
+
+    def _on_file_received(self, path):
+        if not path or not os.path.isfile(path):
+            return
+        if self.auto_workspace and os.path.normcase(os.path.abspath(path)) == os.path.normcase(self.selected_file):
+            return
+        self._stop_job()
+        self.auto_source = None
+        if self.auto_workspace:
+            self.auto_workspace.cleanup()
+            self.auto_workspace = None
+            self.auto_package = None
+        self._idle()
+        super()._on_file_received(path)
+
+    def accept(self):
+        if self._stop is not None or not self.selected_file:
+            return
+        if self.auto_workspace and (not self._current() or not os.path.isfile(self.selected_file)):
+            self.extract_btn.setEnabled(False)
+            self._apply_extract_btn_style(False)
+            self._message('Package or target changed. Reopen the extractor.', '#ffad91')
+            return
+        super().accept()

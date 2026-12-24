@@ -1,0 +1,130 @@
+{
+  "index_url": "https://dl.dell.com/catalog/CatalogIndexPC.cab",
+  "index_version": "2026.12.23",
+  "verified_packages": [
+    {
+      "model": "Latitude 5420",
+      "system_id": "0A20",
+      "index_version": "2026.12.23",
+      "platform_catalog": "https://downloads.dell.com/FOLDER15369392M/1/Latitude_0A20.cab",
+      "platform_catalog_sha256": "f7f8fba305fd490bf71edcbb6fa6560f80437107eb5e09225f9c20aa681255a9",
+      "title": "Dell Latitude 5420 System BIOS",
+      "version": "1.59.0",
+      "date": "November 18, 2026",
+      "release_id": "039KY",
+      "size_bytes": 45508912,
+      "sha256": "f6afeefd0e5bd87dd706c4f3df5e842b7876b052a698784e144d98a1b9ed5ec1",
+      "url": "https://downloads.dell.com/FOLDER15058912M/1/Latitude_5420_1.59.0.exe",
+      "passed": true,
+      "stage": "verified",
+      "http_status": 200,
+      "downloaded_bytes": 45508912,
+      "actual_sha256": "f6afeefd0e5bd87dd706c4f3df5e842b7876b052a698784e144d98a1b9ed5ec1",
+      "signature": {
+        "status": "Valid",
+        "signer": "CN=Dell Technologies Inc., OU=GSCS Design, O=Dell Technologies Inc., L=Round Rock, S=Texas, C=US",
+        "issuer": "CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\", C=US",
+        "thumbprint": "E24DA6A6B8746D376855A6BC8DFE86323D73E963",
+        "type": "Authenticode",
+        "timestamp_signer": "CN=DigiCert SHA256 RSA4096 Timestamp Responder 2026 1, O=\"DigiCert, Inc.\", C=US"
+      },
+      "file": "D:\\BIOS_-TOOL\\research\\dell-download\\step2-20261224-140703\\Latitude_5420_1.59.0.exe",
+      "checked_utc": "2026-12-24T11:07:19.374908+00:00"
+    },
+    {
+      "model": "Precision 5560",
+      "system_id": "0A62",
+      "index_version": "2026.12.23",
+      "platform_catalog": "https://downloads.dell.com/FOLDER15369392M/1/Precision_0A62.cab",
+      "platform_catalog_sha256": "2d18e1b1f65d97d125dd635dd36bab7a8dc29a7baa30a622416a908b0ac35614",
+      "title": "Dell Precision 5560 System BIOS",
+      "version": "1.50.0",
+      "date": "November 23, 2026",
+      "release_id": "JXXWV",
+      "size_bytes": 22197968,
+      "sha256": "59d363646daa91bbab75c603e9b61e0dc182527ae6a42763a2575767374e8b75",
+      "url": "https://downloads.dell.com/FOLDER15060287M/1/XPS9510_Precision5560_1.50.0.exe",
+      "passed": true,
+      "stage": "verified",
+      "http_status": 200,
+      "downloaded_bytes": 22197968,
+      "actual_sha256": "59d363646daa91bbab75c603e9b61e0dc182527ae6a42763a2575767374e8b75",
+      "signature": {
+        "status": "Valid",
+        "signer": "CN=Dell Technologies Inc., OU=GSCS Design, O=Dell Technologies Inc., L=Round Rock, S=Texas, C=US",
+        "issuer": "CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\", C=US",
+        "thumbprint": "E24DA6A6B8746D376855A6BC8DFE86323D73E963",
+        "type": "Authenticode",
+        "timestamp_signer": "CN=DigiCert SHA256 RSA4096 Timestamp Responder 2026 1, O=\"DigiCert, Inc.\", C=US"
+      },
+      "file": "D:\\BIOS_-TOOL\\research\\dell-download\\step2-20261224-140703\\XPS9510_Precision5560_1.50.0.exe",
+      "checked_utc": "2026-12-24T11:07:13.867084+00:00"
+    },
+    {
+      "model": "OptiPlex 7090",
+      "system_id": "0A52",
+      "index_version": "2026.12.23",
+      "platform_catalog": "https://downloads.dell.com/FOLDER15369392M/1/Optiplex_0A52.cab",
+      "platform_catalog_sha256": "d84edd0167ee8403b4e5d07e377c19f6d8c9137df1a30957782376bf9241f6eb",
+      "title": "Dell OptiPlex 7090 System BIOS",
+      "version": "1.46.0",
+      "date": "November 05, 2026",
+      "release_id": "4NX5G",
+      "size_bytes": 48902968,
+      "sha256": "15e69d6cc413d8695bac42a05517960d8d3aa2592aa1185445bd81e4641e2e83",
+      "url": "https://downloads.dell.com/FOLDER15075476M/1/OptiPlex_7090_1.46.0.exe",
+      "passed": true,
+      "stage": "verified",
+      "http_status": 200,
+      "downloaded_bytes": 48902968,
+      "actual_sha256": "15e69d6cc413d8695bac42a05517960d8d3aa2592aa1185445bd81e4641e2e83",
+      "signature": {
+        "status": "Valid",
+        "signer": "CN=Dell Technologies Inc., OU=GSCS Design, O=Dell Technologies Inc., L=Round Rock, S=Texas, C=US",
+        "issuer": "CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\", C=US",
+        "thumbprint": "E24DA6A6B8746D376855A6BC8DFE86323D73E963",
+        "type": "Authenticode",
+        "timestamp_signer": "CN=DigiCert SHA256 RSA4096 Timestamp Responder 2026 1, O=\"DigiCert, Inc.\", C=US"
+      },
+      "file": "D:\\BIOS_-TOOL\\research\\dell-download\\step2-20261224-140703\\OptiPlex_7090_1.46.0.exe",
+      "checked_utc": "2026-12-24T11:07:19.220859+00:00"
+    },
+    {
+      "model": "Inspiron 15 3520",
+      "system_id": "0B65",
+      "index_version": "2026.12.23",
+      "platform_catalog": "https://downloads.dell.com/FOLDER15369392M/1/Inspiron_0B65.cab",
+      "platform_catalog_sha256": "ed501f0edf35e4c3e2d039cafc46b022766d64e9b30647f4834a85afa6cf7f35",
+      "title": "Dell Inspiron 15 3520 and Vostro 3420/3520 System BIOS",
+      "version": "1.46.0",
+      "date": "December 16, 2026",
+      "release_id": "VV1C3",
+      "size_bytes": 123010752,
+      "sha256": "5c2c5e65b587ce62cfbf2c24652f6c27c0b315850c32574686507c4f5d33db96",
+      "url": "https://downloads.dell.com/FOLDER15186856M/1/Inspiron_Vostro_3420_3520_1.46.0.exe",
+      "passed": true,
+      "stage": "verified",
+      "http_status": 200,
+      "downloaded_bytes": 123010752,
+      "actual_sha256": "5c2c5e65b587ce62cfbf2c24652f6c27c0b315850c32574686507c4f5d33db96",
+      "signature": {
+        "status": "Valid",
+        "signer": "CN=Dell Technologies Inc., OU=GSCS Design, O=Dell Technologies Inc., L=Round Rock, S=Texas, C=US",
+        "issuer": "CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\", C=US",
+        "thumbprint": "E24DA6A6B8746D376855A6BC8DFE86323D73E963",
+        "type": "Authenticode",
+        "timestamp_signer": "CN=DigiCert SHA256 RSA4096 Timestamp Responder 2026 1, O=\"DigiCert, Inc.\", C=US"
+      },
+      "file": "D:\\BIOS_-TOOL\\research\\dell-download\\step2-20261224-140703\\Inspiron_Vostro_3420_3520_1.46.0.exe",
+      "checked_utc": "2026-12-24T11:07:35.507576+00:00"
+    }
+  ],
+  "blocked_catalogs": [
+    {
+      "model": "Vostro 15 3510",
+      "system_id": "0ADC",
+      "stage": "platform catalog",
+      "error": "HTTP Error 403: Forbidden"
+    }
+  ]
+}
