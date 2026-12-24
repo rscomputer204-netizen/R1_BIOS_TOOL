@@ -8,7 +8,8 @@ from hp_bios_download import (
     HPError, Identity, MAX_PACKAGE, Package, UNKNOWN, _catalog, _download_verified,
 )
 
-INDEX = 'https://dl.dell.com/catalog/CatalogIndexPC.cab'
+MIRROR = 'https://dl.dell.com/'
+INDEX = MIRROR + 'catalog/CatalogIndexPC.cab'
 BASE = 'https://downloads.dell.com/'
 MONTHS = 'January February March April May June July August September October November December'.split()
 EXE_PATH = re.compile(r'FOLDER[A-Za-z0-9]+/[0-9]+/([A-Za-z0-9][A-Za-z0-9_.-]{0,180}\.exe)', re.I)
@@ -112,11 +113,30 @@ def from_dmi(info):
     return Identity(next(iter(ids), ''), model)
 
 
-def _read(url, **checks):
-    try:
-        xml = _catalog(url, brand='Dell', **checks)
-    except HTTPError as error:
-        raise DellError(f'Dell returned HTTP {error.code}. Retry later or use Dell Support.') from error
+def _official_request(url, operation, cancelled, stage):
+    # Dell publishes the same relative paths on two HTTPS hosts. Never follow
+    # arbitrary redirects or retry failed integrity or publisher checks.
+    if url == INDEX:
+        alternate = BASE + 'catalog/CatalogIndexPC.cab'
+    elif url.startswith(BASE):
+        alternate = MIRROR + url[len(BASE):]
+    else:
+        raise DellError('Unexpected Dell download address.')
+    for address in (url, alternate):
+        if cancelled():
+            raise DellError('Request cancelled.')
+        try:
+            return operation(address)
+        except HTTPError as error:
+            error.close()
+            if address == url and error.code in (403, 404, 502, 503, 504):
+                continue
+            raise DellError(f'Dell {stage}: HTTP {error.code}. Retry later or use Dell Support.') from error
+
+
+def _read(url, *, cancelled=lambda: False, stage='catalog', **checks):
+    xml = _official_request(url, lambda address: _catalog(address, brand='Dell', **checks),
+                            cancelled, stage)
     for node in xml.iter():
         node.tag = node.tag.rsplit('}', 1)[-1]
     return xml
@@ -212,7 +232,7 @@ def parse_packages(root, sid):
 def search(identity, cancelled=lambda: False):
     if cancelled():
         raise DellError('Lookup cancelled.')
-    matches = resolve_platforms(_read(INDEX), identity)
+    matches = resolve_platforms(_read(INDEX, cancelled=cancelled, stage='index'), identity)
     common = None
     names = set()
     for sid, (name, ref) in matches.items():
@@ -223,7 +243,8 @@ def search(identity, cancelled=lambda: False):
         if not CAB_PATH.fullmatch(path):
             raise DellError('Unexpected Dell platform catalog path.')
         size, digest = _metadata(ref, 16 << 20)
-        root = _read(BASE + path, expected_size=size, expected_hash=digest)
+        root = _read(BASE + path, cancelled=cancelled, stage=f'catalog {sid}',
+                     expected_size=size, expected_hash=digest)
         if root.get('identifier') != ref.get('id'):
             raise DellError(f'Dell catalog does not match System ID {sid}.')
         packages = parse_packages(root, sid)
@@ -242,7 +263,9 @@ def download(package, folder, cancelled=lambda: False, progress=lambda value: No
     match = EXE_PATH.fullmatch(package.url.removeprefix(BASE))
     if not package.url.startswith(BASE) or not match or package.filename != match[1]:
         raise DellError('Unexpected Dell BIOS download address.')
-    try:
-        return _download_verified(package, folder, cancelled, progress, 'Dell', package.filename)
-    except HTTPError as error:
-        raise DellError(f'Dell returned HTTP {error.code}. Retry later or use Dell Support.') from error
+
+    def fetch(address):
+        return _download_verified(replace(package, url=address), folder, cancelled,
+                                  progress, 'Dell', package.filename)
+
+    return _official_request(package.url, fetch, cancelled, f'BIOS {package.number}')
