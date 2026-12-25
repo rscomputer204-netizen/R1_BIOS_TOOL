@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.101",
+    "version": "R1.1.0.102",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated dell_bios_download.py (def from_dmi()).\n\u2022 Added new module: latitude5400-loaded.png\n\u2022 Added new module: latitude5400-versions.png",
-    "date": "2026-12-24 16:50:09"
+    "changelog": "\u2022 extractor_dialog.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated hp_bios_dialog.py (def _label()).\n\u2022 Added new module: hp_bios_cache.py\n\u2022 Added new module: python-download-now-854a.png\n\u2022 Added new module: python-preloaded-854a.png\n\u2022 Added new module: rust-cyberpunk.png",
+    "date": "2026-12-25 16:37:29"
 }

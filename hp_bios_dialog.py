@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+import hp_bios_cache
 import hp_bios_download as hp
 
 
@@ -51,6 +52,17 @@ def _label(text, name, wrap=False):
     widget.setTextFormat(Qt.TextFormat.PlainText)
     widget.setWordWrap(wrap)
     return widget
+
+
+def _discard_results(queue):
+    # A completed HP download can still be waiting for the next UI timer tick.
+    while True:
+        try:
+            kind, result = queue.get_nowait()
+        except Empty:
+            return
+        if kind == 'prepared':
+            result.staging.cleanup()
 
 
 class HPBiosDialog(QDialog):
@@ -143,10 +155,12 @@ class HPBiosDialog(QDialog):
         self.retry.clicked.connect(self.lookup)
         self.close_button = QPushButton('Close')
         self.close_button.clicked.connect(self.reject)
-        self.save = QPushButton('Download to folder…')
+        self.save = QPushButton('Download Now' if brand == 'HP' else 'Download to folder…')
         self.save.setObjectName('download')
         self.save.setEnabled(False)
-        self.save.clicked.connect(self.choose_folder)
+        if brand == 'HP':
+            self.save.setToolTip('Save this version in R1 for BIOS RG Clean EXE on this System ID.')
+        self.save.clicked.connect(self.download_selected)
         for button in (self.retry, self.close_button, self.save):
             button.setAutoDefault(False)
             footer.addWidget(button)
@@ -190,20 +204,25 @@ class HPBiosDialog(QDialog):
     def cancel(self):
         self.stop.set()
         self.timer.stop()
+        _discard_results(self.queue)
 
     def run_job(self, kind, operation):
-        queue = self.queue
+        queue, stopped = self.queue, self.stop.is_set
 
         def run():
             try:
                 queue.put((kind, operation()))
             except Exception as error:
                 queue.put(('error', str(error)))
+            if stopped():
+                _discard_results(queue)
 
         Thread(target=run, daemon=True, name=f'r1-{self.brand.lower()}-{kind}').start()
 
     def load_catalog(self, result):
         board, models, self.packages = result
+        self.catalog_board = board
+        self.catalog_models = tuple(models)
         ids = board.split(' / ')
         kind = 'Machine Type' if self.brand == 'Lenovo' else 'System ID'
         self.board.setText(f'{kind}  {board}' if len(ids) <= 3 else f'{len(ids)} matching {kind}s')
@@ -267,6 +286,8 @@ class HPBiosDialog(QDialog):
             self.note.setText(f'{kind}  ·  Version {p.version}  ·  {filename}')
 
     def poll(self):
+        if self.stop.is_set():
+            return
         if not self.still_current():
             self.reject()
             return
@@ -291,7 +312,16 @@ class HPBiosDialog(QDialog):
                     self.filter.setEnabled(True)
                     self.table.setEnabled(True)
                     self.selection_changed()
-                    if kind == 'saved':
+                    if kind == 'prepared':
+                        try:
+                            value.publish()
+                        except OSError as error:
+                            self.message(f'Not saved: {error}', 'error')
+                        else:
+                            version = value.package.version or value.package.number
+                            self.message(f'HP BIOS {version} verified and saved. It will load automatically '
+                                         'in BIOS RG Clean EXE.', 'success')
+                    elif kind == 'saved':
                         self.message(f'Verified and saved: {value}', 'success')
                     else:
                         self.message(f'Not saved: {value}', 'error')
@@ -301,16 +331,17 @@ class HPBiosDialog(QDialog):
                     self.models.setText('No package selected. Check the device details or retry the catalog lookup.')
                     self.retry.show()
 
-    def choose_folder(self):
+    def download_selected(self):
         row = self.table.currentRow()
         if (self.phase != 'ready' or not self.still_current() or not 0 <= row < len(self.packages)
                 or self.table.isRowHidden(row)):
             return
         package = self.packages[row]
-        filename = getattr(package, 'filename', package.number + '.exe')
-        folder = QFileDialog.getExistingDirectory(self, f'Save {filename} in folder')
-        if not folder or not self.still_current():
-            return
+        if self.brand != 'HP':
+            filename = getattr(package, 'filename', package.number + '.exe')
+            folder = QFileDialog.getExistingDirectory(self, f'Save {filename} in folder')
+            if not folder or not self.still_current():
+                return
         self.phase = 'downloading'
         self.filter.setEnabled(False)
         self.table.setEnabled(False)
@@ -321,6 +352,14 @@ class HPBiosDialog(QDialog):
         self.bar.show()
         self.message(f'Downloading {package.number} from {self.brand}…')
         stopped, queue = self.stop.is_set, self.queue
-        download = self.provider.download
-        self.run_job('saved', lambda: download(package, Path(folder), stopped,
-                                                  lambda value: queue.put(('percent', value))))
+
+        def progress(value):
+            queue.put(('percent', value))
+
+        if self.brand == 'HP':
+            identity, board, models = self.identity, self.catalog_board, self.catalog_models
+            self.run_job('prepared', lambda: hp_bios_cache.prepare_download(
+                identity, board, models, package, stopped, progress))
+        else:
+            download = self.provider.download
+            self.run_job('saved', lambda: download(package, Path(folder), stopped, progress))

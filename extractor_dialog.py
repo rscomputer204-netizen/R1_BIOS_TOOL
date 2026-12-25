@@ -499,24 +499,31 @@ class ExtractorDropDialog(QDialog):
             self.move(event.globalPosition().toPoint() - self._drag_pos)
 
 
-def _fetch_latest_bios(provider, brand, identity, stop, messages):
+def _fetch_bios(provider, brand, identity, stop, messages, saved=None):
     """No Qt objects on the worker. The result owns its private workspace."""
     workspace = None
     try:
-        board, _, packages = provider.search(identity, stop.is_set)
+        if saved is not None:
+            board, package = saved
+        else:
+            board, _, packages = provider.search(identity, stop.is_set)
+            # Latest is opt-in and must never fall back to a superseded release.
+            if not packages or packages[0].older:
+                raise ValueError(f'No single current BIOS confirmed by {brand}. Choose a file manually.')
+            package = packages[0]
+            version = package.version or package.number
+            messages.put(('status', f'{brand} {board}  ·  {version}  ·  {package.size / 1048576:.1f} MiB'))
         if stop.is_set():
             return
-        # Use the same ordering as the version picker, never a superseded fallback.
-        if not packages or packages[0].older:
-            raise ValueError(f'No single current BIOS confirmed by {brand}. Choose a file manually.')
-        package = packages[0]
-        version = package.version or package.number
-        messages.put(('status', f'{brand} {board}  ·  {version}  ·  {package.size / 1048576:.1f} MiB'))
         workspace = TemporaryDirectory(prefix=f'r1-{brand.lower()}-rg-', ignore_cleanup_errors=True)
-        path = provider.download(package, workspace.name, stop.is_set,
-                           lambda value: messages.put(('progress', value)))
+        if saved is not None:
+            from hp_bios_cache import verified_copy
+            path = verified_copy(saved, workspace.name, stop.is_set)
+        else:
+            path = provider.download(package, workspace.name, stop.is_set,
+                                     lambda value: messages.put(('progress', value)))
         if not stop.is_set():
-            messages.put(('ready', (workspace, path, package, board)))
+            messages.put(('ready', (workspace, path, package, board, saved is not None)))
             workspace = None
     except Exception as error:
         messages.put(('error', str(error)))
@@ -526,7 +533,7 @@ def _fetch_latest_bios(provider, brand, identity, stop, messages):
 
 
 class HpRgExtractorDialog(ExtractorDropDialog):
-    """Manual EXE picker with an opt-in, verified OEM catalog source."""
+    """Local EXE, saved HP selection or an explicitly requested latest OEM release."""
 
     def __init__(self, parent, initial_dir, *, brand='HP'):
         self.brand = brand
@@ -536,14 +543,18 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         self.auto_source = None
         self.auto_workspace = None
         self.auto_package = None
+        self._saved_summary = ''
         super().__init__(title='BIOS RG .EXE EXTRACTOR',
-                         subtitle=f'Choose the latest BIOS from {brand} or use a local update package.',
+                         subtitle=('Use your saved HP BIOS, load the latest or choose a local file.' if brand == 'HP'
+                                   else f'Choose the latest BIOS from {brand} or use a local update package.'),
                          accepted_exts=['.exe'], initial_dir=initial_dir, parent=parent)
         self._timer = QTimer(self)
         self._timer.setInterval(80)
         self._timer.timeout.connect(self._poll)
         self.finished.connect(self._finished)
         self._idle()
+        if brand == 'HP' and self.auto_btn.isEnabled():
+            self._start_load(preload=True)
 
     def _add_source_options(self, layout):
         self.drop_zone.setMinimumHeight(116)
@@ -613,8 +624,11 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         self.auto_btn.setEnabled(available)
         self.auto_btn.setText('AUTO LOAD LATEST')
         self.auto_btn.setIcon(self._download_icon)
-        self._message(f'Downloads and verifies the latest official {self.brand} BIOS.' if available else
-                      f'Run Extract DMI on the current {self.brand} dump to enable Auto Load.')
+        if self._saved_summary and self._current():
+            self._message(self._saved_summary, '#63e7bd')
+        else:
+            self._message(f'Downloads and verifies the latest official {self.brand} BIOS.' if available else
+                          f'Run Extract DMI on the current {self.brand} dump to enable Auto Load.')
 
     def _current(self):
         win = self.parent()
@@ -643,28 +657,42 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             self._stop_job()
             self._idle()
             return
+        self._start_load()
+
+    def _start_load(self, *, preload=False):
         win = self.parent()
+        if self.auto_workspace and not self._current():
+            self._message('Target changed. Reopen the extractor.', '#ffad91')
+            return
         if not win._bios_available(self.brand):
             self._idle()
             return
-        self.auto_source = win._bios_dmi_source
+        source = win._bios_dmi_source
+        saved = None
         try:
-            identity = self.provider.from_dmi(self.auto_source[1])
-        except ValueError as error:
-            self._message(str(error), '#ffad91')
+            identity = self.provider.from_dmi(source[1])
+            if preload:
+                from hp_bios_cache import saved_selection
+                saved = saved_selection(identity)
+                if saved is None:
+                    return
+        except (ValueError, OSError) as error:
+            if not preload:
+                self._message(str(error), '#ffad91')
             return
+        self.auto_source = source
         self._messages = SimpleQueue()
         self._stop = Event()
         self.auto_btn.setIcon(QIcon())
         self.auto_btn.setText('STOP AUTO LOAD')
         self.extract_btn.setEnabled(False)
         self._apply_extract_btn_style(False)
-        self._message(f'Checking the {self.brand} catalog…')
+        self._message('Verifying your saved HP BIOS…' if preload else f'Checking the {self.brand} catalog…')
         self.bar.setRange(0, 0)
         self.bar.show()
         self._timer.start()
-        Thread(target=_fetch_latest_bios,
-               args=(self.provider, self.brand, identity, self._stop, self._messages),
+        Thread(target=_fetch_bios,
+               args=(self.provider, self.brand, identity, self._stop, self._messages, saved),
                name=f'r1-{self.brand.lower()}-auto-load', daemon=True).start()
 
     def _poll(self):
@@ -690,14 +718,22 @@ class HpRgExtractorDialog(ExtractorDropDialog):
                 self._message(value, '#ffad91')
             elif kind == 'ready':
                 self._stop_job()
-                workspace, path, package, board = value
+                workspace, path, package, board, from_cache = value
                 if not path.is_file():
                     workspace.cleanup()
                     self._message('Package unavailable. Retry Auto Load.', '#ffad91')
                     return
+                if self.auto_workspace:
+                    self.auto_workspace.cleanup()
                 self.auto_workspace = workspace
                 self.auto_package = package
                 super()._on_file_received(str(path))
+                if from_cache:
+                    version = package.version or package.number
+                    self._saved_summary = f'Saved HP BIOS  ·  {version}  ·  System ID {board}  ·  Verified'
+                    self._idle()
+                    return
+                self._saved_summary = ''
                 self.auto_btn.setIcon(QIcon())
                 self.auto_btn.setText(f'{self.brand.upper()} BIOS LOADED')
                 self.auto_btn.setEnabled(False)
@@ -710,6 +746,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             return
         self._stop_job()
         self.auto_source = None
+        self._saved_summary = ''
         if self.auto_workspace:
             self.auto_workspace.cleanup()
             self.auto_workspace = None
