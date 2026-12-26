@@ -20,7 +20,11 @@ class HPError(ValueError):
 
 
 def provider_for(brand):
-    if brand == 'Lenovo':
+    if brand == 'ASUS':
+        import asus_bios_download as provider
+    elif brand == 'Acer':
+        import acer_bios_download as provider
+    elif brand == 'Lenovo':
         import lenovo_bios_download as provider
     elif brand == 'Dell':
         import dell_bios_download as provider
@@ -209,6 +213,7 @@ def _verify_publisher(path, brand='HP'):
         'HP': r'HP Inc\.?|Hewlett-Packard Company',
         'Dell': r'Dell Technologies Inc\.?|Dell Inc\.?',
         'Lenovo': r'Lenovo',
+        'ASUS': r'ASUSTeK COMPUTER INC\.?',
     }[brand]
     command = ("$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:R1_HP_FILE; "
                "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch "

@@ -1,5 +1,4 @@
-"""Download-only HP, Dell and Lenovo firmware picker for R1's Python DMI panel."""
-from pathlib import Path
+"""Download-only HP, Dell, Lenovo, ASUS and Acer firmware picker for R1's Python DMI panel."""
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
@@ -11,8 +10,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-import hp_bios_cache
+import hp_bios_cache as firmware_cache
 import hp_bios_download as hp
+import model_bios_download as model_catalog
 
 
 _STYLE = '''
@@ -55,7 +55,7 @@ def _label(text, name, wrap=False):
 
 
 def _discard_results(queue):
-    # A completed HP download can still be waiting for the next UI timer tick.
+    # A verified download may still be waiting for the next UI timer tick.
     while True:
         try:
             kind, result = queue.get_nowait()
@@ -70,7 +70,8 @@ class HPBiosDialog(QDialog):
         super().__init__(parent)
         self.brand = brand
         self.provider = hp.provider_for(brand)
-        column = {'HP': 'SoftPaq', 'Dell': 'Release ID', 'Lenovo': 'Package ID'}[brand]
+        self.model_lookup = brand in model_catalog.BRANDS
+        column = {'HP': 'SoftPaq', 'Dell': 'Release ID', 'Lenovo': 'Package ID'}.get(brand, 'Package')
         self.setWindowTitle(f'Download {brand} BIOS')
         self.setObjectName('hpBiosPicker')
         self.setStyleSheet(_STYLE)
@@ -150,16 +151,23 @@ class HPBiosDialog(QDialog):
         layout.addWidget(self.bar)
         footer = QHBoxLayout()
         footer.addWidget(_label('Download only · No flashing', 'subtle', True), 1)
+        self.export = QPushButton('Save copy…')
+        self.export.setAutoDefault(False)
+        self.export.setToolTip('Save the last downloaded package to a new folder without another download.')
+        self.export.hide()
+        self.export.clicked.connect(self.export_saved)
+        footer.addWidget(self.export)
+        self.saved_row = -1
         self.retry = QPushButton('Retry lookup')
         self.retry.hide()
         self.retry.clicked.connect(self.lookup)
         self.close_button = QPushButton('Close')
         self.close_button.clicked.connect(self.reject)
-        self.save = QPushButton('Download Now' if brand == 'HP' else 'Download to folder…')
+        self.save = QPushButton('Download Now')
         self.save.setObjectName('download')
         self.save.setEnabled(False)
-        if brand == 'HP':
-            self.save.setToolTip('Save this version in R1 for BIOS RG Clean EXE on this System ID.')
+        self.save.setToolTip('Save this model-specific package in R1. The installer is never run.'
+                             if self.model_lookup else 'Save this version in R1 for BIOS RG Clean EXE on this device.')
         self.save.clicked.connect(self.download_selected)
         for button in (self.retry, self.close_button, self.save):
             button.setAutoDefault(False)
@@ -225,12 +233,21 @@ class HPBiosDialog(QDialog):
         self.catalog_models = tuple(models)
         ids = board.split(' / ')
         kind = 'Machine Type' if self.brand == 'Lenovo' else 'System ID'
-        self.board.setText(f'{kind}  {board}' if len(ids) <= 3 else f'{len(ids)} matching {kind}s')
+        if self.model_lookup:
+            self.board.setText(f'Model  {board.split("_")[-1]}')
+        else:
+            self.board.setText(f'{kind}  {board}' if len(ids) <= 3 else f'{len(ids)} matching {kind}s')
         self.board.setToolTip(board)
         self.board.show()
         self.models.setText('  /  '.join(models))
         if self.brand == 'Lenovo':
             self.models.setText(self.models.text() + '  ·  Current catalog release only')
+        if self.model_lookup:
+            hint = ('ASUS SHA-256 required  ·  Windows or EZ Flash' if self.brand == 'ASUS' else
+                    'ZIP only  ·  Acer does not publish a checksum here')
+            if self.packages and self.packages[0].older:
+                hint += '  ·  Latest unavailable; select an older release manually.'
+            self.models.setText(f'{models[0]}  ·  {hint}')
         self.table.setRowCount(len(self.packages))
         for row, package in enumerate(self.packages):
             fields = ('Older' if package.older else 'Current', package.version, package.date,
@@ -277,6 +294,8 @@ class HPBiosDialog(QDialog):
         row = self.table.currentRow()
         valid = 0 <= row < len(self.packages) and not self.table.isRowHidden(row)
         self.save.setEnabled(valid and self.phase == 'ready')
+        self.export.setVisible(self.model_lookup and valid and row == self.saved_row)
+        self.export.setEnabled(self.phase == 'ready')
         self.summary.setVisible(valid)
         if valid:
             p = self.packages[row]
@@ -284,6 +303,33 @@ class HPBiosDialog(QDialog):
             kind = 'Older release' if p.older else 'Current release'
             filename = getattr(p, 'filename', p.number + '.exe')
             self.note.setText(f'{kind}  ·  Version {p.version}  ·  {filename}')
+
+    def export_saved(self):
+        if (not self.model_lookup or self.phase != 'ready' or not self.still_current()
+                or not 0 <= self.saved_row < len(self.packages) or self.table.currentRow() != self.saved_row):
+            return
+        folder = QFileDialog.getExistingDirectory(self, 'Save a copy in this folder')
+        if not folder or not self.still_current():
+            return
+        expected = self.packages[self.saved_row]
+        identity, brand, cancelled = self.identity, self.brand, self.stop.is_set
+
+        def copy():
+            current = firmware_cache.saved_selection(identity, brand=brand)
+            if (not current or current[1].number != expected.number or current[1].url != expected.url
+                    or (expected.digest and current[1].digest != expected.digest)):
+                raise ValueError('The saved selection changed. Download this version again.')
+            return firmware_cache.verified_copy(current, folder, cancelled, brand=brand)
+
+        self.phase = 'copying'
+        self.table.setEnabled(False)
+        self.filter.setEnabled(False)
+        self.save.setEnabled(False)
+        self.export.setEnabled(False)
+        self.bar.setRange(0, 0)
+        self.bar.show()
+        self.message('Checking the saved package before copying…')
+        self.run_job('copied', copy)
 
     def poll(self):
         if self.stop.is_set():
@@ -301,7 +347,12 @@ class HPBiosDialog(QDialog):
             elif kind == 'percent':
                 self.bar.setValue(value)
                 if value == 100:
-                    self.message(f'Verifying file size, SHA-256 and the {self.brand} publisher signature…')
+                    if self.brand == 'Acer':
+                        self.message('Checking the ZIP and catalog size. No vendor checksum is provided.')
+                    elif self.brand == 'ASUS':
+                        self.message('Checking ASUS SHA-256 and package type…')
+                    else:
+                        self.message(f'Verifying file size, SHA-256 and the {self.brand} publisher signature…')
                 else:
                     self.message(f'Downloading from {self.brand}… {value}%')
             else:
@@ -319,10 +370,16 @@ class HPBiosDialog(QDialog):
                             self.message(f'Not saved: {error}', 'error')
                         else:
                             version = value.package.version or value.package.number
-                            self.message(f'HP BIOS {version} verified and saved. It will load automatically '
-                                         'in BIOS RG Clean EXE.', 'success')
-                    elif kind == 'saved':
-                        self.message(f'Verified and saved: {value}', 'success')
+                            if self.model_lookup:
+                                self.saved_row = self.table.currentRow()
+                                self.selection_changed()
+                                self.message(f'Saved to R1  ·  {value.package.assurance}. '
+                                             'Use Save copy or reopen BIOS RG Fix.', 'success')
+                            else:
+                                self.message(f'{self.brand} BIOS {version} verified and saved. '
+                                             'It will load automatically in BIOS RG Clean EXE.', 'success')
+                    elif kind == 'copied':
+                        self.message(f'Copy saved: {value}', 'success')
                     else:
                         self.message(f'Not saved: {value}', 'error')
                 else:
@@ -337,12 +394,8 @@ class HPBiosDialog(QDialog):
                 or self.table.isRowHidden(row)):
             return
         package = self.packages[row]
-        if self.brand != 'HP':
-            filename = getattr(package, 'filename', package.number + '.exe')
-            folder = QFileDialog.getExistingDirectory(self, f'Save {filename} in folder')
-            if not folder or not self.still_current():
-                return
         self.phase = 'downloading'
+        self.export.setEnabled(False)
         self.filter.setEnabled(False)
         self.table.setEnabled(False)
         self.save.setEnabled(False)
@@ -356,10 +409,7 @@ class HPBiosDialog(QDialog):
         def progress(value):
             queue.put(('percent', value))
 
-        if self.brand == 'HP':
-            identity, board, models = self.identity, self.catalog_board, self.catalog_models
-            self.run_job('prepared', lambda: hp_bios_cache.prepare_download(
-                identity, board, models, package, stopped, progress))
-        else:
-            download = self.provider.download
-            self.run_job('saved', lambda: download(package, Path(folder), stopped, progress))
+        identity, board, models = self.identity, self.catalog_board, self.catalog_models
+        brand = self.brand
+        self.run_job('prepared', lambda: firmware_cache.prepare_download(
+            identity, board, models, package, stopped, progress, brand=brand))

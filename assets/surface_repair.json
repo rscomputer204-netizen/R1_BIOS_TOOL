@@ -1,0 +1,144 @@
+{
+  "profiles": [
+    {
+      "model": "Surface Laptop Go",
+      "sku": "Surface_Laptop_Go_1943",
+      "descriptor": "bc1efdbe82bd54340c4a0c1f1152743a8a6bd5f051fd1f100e3243bcf639456d",
+      "me_start": 790528,
+      "bios_start": 6291456,
+      "branch": "13.0",
+      "version": "13.0.55.1889",
+      "chipset": "ICP-LP D",
+      "blocks": [
+        {
+          "starts": [
+            1048576,
+            3670016
+          ],
+          "size": 2621440,
+          "hash": "69de375719d9efa0f54011db5a9d2c61d4be3e76f4b8c65d928d06600bfff78e"
+        },
+        {
+          "starts": [
+            6291456,
+            6619136
+          ],
+          "size": 327680,
+          "hash": "10f131e54008df95918f77c64d44b4acaa4062295970fdd296c92f31c32fa2e6"
+        },
+        {
+          "starts": [
+            7340032,
+            7864320
+          ],
+          "size": 524288,
+          "hash": "3ee55ec4cbb5275a051c8694e5286ba58012c87b60ea22d37c7d1c07e0ee1e3d"
+        },
+        {
+          "starts": [
+            8519680,
+            9568256
+          ],
+          "size": 917504,
+          "hash": "d0de1aae95b882d98b53de167ba45cb04625aef2f93b37f3bdad3dedebb304b7"
+        }
+      ]
+    },
+    {
+      "model": "Surface Go 2",
+      "sku": "Surface_Go_2_1926",
+      "descriptor": "efa7a621787f159b8408435571d202dd29f44d52699dc37e2651f67f55306c69",
+      "me_start": 4096,
+      "bios_start": 9437184,
+      "branch": "11.8",
+      "version": "11.8.90.3987",
+      "chipset": "SPT/KBP-LP C",
+      "blocks": [
+        {
+          "starts": [
+            655360
+          ],
+          "size": 3670016,
+          "hash": "f9945be88758be61763c8b0dfe53c9392f2b4580c87cadb09e97e63383dda598"
+        },
+        {
+          "starts": [
+            6029312
+          ],
+          "size": 1310720,
+          "hash": "82665e105edf04f9efbecf90229981f6cd8766560d87751790e9b4696304be35"
+        }
+      ]
+    },
+    {
+      "model": "Surface Laptop 3",
+      "sku": "Surface_Laptop_3_1867:1868",
+      "descriptor": "e5214d237b48add650b90472dda91dbd2c8801cda572f8d0bed53817b29bc7e5",
+      "me_start": 790528,
+      "bios_start": 6291456,
+      "branch": "13.0",
+      "version": "13.0.67.2384",
+      "chipset": "ICP-LP D",
+      "blocks": [
+        {
+          "starts": [
+            1048576,
+            3670016
+          ],
+          "size": 2621440,
+          "hash": "9266d54a7c009d69d0b5c46355282b4636a78580e481b694f800ef30e6843d46"
+        },
+        {
+          "starts": [
+            6291456,
+            6619136
+          ],
+          "size": 327680,
+          "hash": "6627fa0aa4674ef56b4235d88a1baa807f1f40e00b8eed271a0f62ae29f0489e"
+        },
+        {
+          "starts": [
+            7340032,
+            7864320
+          ],
+          "size": 524288,
+          "hash": "27e0e2c9deb0cc4180a26e93431f5362b06de456cc7b146528949b7c11cb6162"
+        },
+        {
+          "starts": [
+            8519680,
+            9568256
+          ],
+          "size": 917504,
+          "hash": "1821d210741bc99400b856501915d5c7c324046c34a5fd1d4968a1943d8510d6"
+        }
+      ]
+    }
+  ],
+  "tools": {
+    "11.8": {
+      "folder": "069. FIT v11.8.86.3877",
+      "version": "11.8.86.3877",
+      "engine": "520a56ecc367b2e21aa6459f65a15df0fa6f8a6bedcce8002db4abd15acde43b",
+      "companion": "2391ad0080740a05002a89fd767cfee9c9e7299a2eba6c56dfd91868d45577b9",
+      "component": "Firmware_Repository/ME_Region/11/11.8.92.4222_CON_LP_C_YPDM_PRD_RGN_E809BE14/11.8.92.4222_CON_LP_C_YPDM_PRD_RGN_E809BE14.bin",
+      "digest": "67bfe7ed72a3889ecec8d244ec2c7c4ae4c389cf7fc06c8507de195b2b305a0b",
+      "length": 2031616,
+      "target": "11.8.92.4222",
+      "part": "ME Region.bin",
+      "stock": true
+    },
+    "13.0": {
+      "folder": "086. FIT v13.0.37.1556",
+      "version": "13.0.37.1556",
+      "engine": "23a2864b1e353abb9ac36b685191fa06a304f625d647e7c84b93ecbb854ac612",
+      "companion": "09dfa9ee3f4ab4fcc8b86f71d5a10b1ac7118127a2f4f55695add1d631a80315",
+      "component": "Firmware_Repository/ME_Region/13/13.0.72.2490_CON_LP_D_PRD_EXTR_74673E47/13.0.72.2490_CON_LP_D_PRD_EXTR_74673E47.bin",
+      "digest": "ec257e035255f34863ec420be39fca5f718054010b0f0d2d1e0aa0cf9b8fc809",
+      "length": 3424256,
+      "target": "13.0.72.2490",
+      "part": "ME Sub Partition.bin",
+      "stock": false
+    }
+  }
+}

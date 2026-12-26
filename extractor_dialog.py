@@ -509,16 +509,20 @@ def _fetch_bios(provider, brand, identity, stop, messages, saved=None):
             board, _, packages = provider.search(identity, stop.is_set)
             # Latest is opt-in and must never fall back to a superseded release.
             if not packages or packages[0].older:
-                raise ValueError(f'No single current BIOS confirmed by {brand}. Choose a file manually.')
+                raise ValueError(f'No supported current BIOS from {brand}. Choose a version in Download {brand} BIOS.')
             package = packages[0]
             version = package.version or package.number
             messages.put(('status', f'{brand} {board}  ·  {version}  ·  {package.size / 1048576:.1f} MiB'))
         if stop.is_set():
             return
+        from model_bios_download import BRANDS, receive
         workspace = TemporaryDirectory(prefix=f'r1-{brand.lower()}-rg-', ignore_cleanup_errors=True)
         if saved is not None:
             from hp_bios_cache import verified_copy
-            path = verified_copy(saved, workspace.name, stop.is_set)
+            path = verified_copy(saved, workspace.name, stop.is_set, brand=brand)
+        elif brand in BRANDS:
+            path, package = receive(package, workspace.name, stop.is_set,
+                                    lambda value: messages.put(('progress', value)))
         else:
             path = provider.download(package, workspace.name, stop.is_set,
                                      lambda value: messages.put(('progress', value)))
@@ -533,19 +537,24 @@ def _fetch_bios(provider, brand, identity, stop, messages, saved=None):
 
 
 class HpRgExtractorDialog(ExtractorDropDialog):
-    """Local EXE, saved HP selection or an explicitly requested latest OEM release."""
+    """Local EXE, saved library selection or an explicitly requested latest OEM release."""
 
     def __init__(self, parent, initial_dir, *, brand='HP'):
-        self.brand = brand
+        from hp_bios_cache import SUPPORTED_BRANDS
         from hp_bios_download import provider_for
+
+        self.brand = brand
+        self.model_download = brand in ('ASUS', 'Acer')
         self.provider = provider_for(brand)
+        use_library = brand in SUPPORTED_BRANDS
         self._stop = None
         self.auto_source = None
         self.auto_workspace = None
         self.auto_package = None
         self._saved_summary = ''
-        super().__init__(title='BIOS RG .EXE EXTRACTOR',
-                         subtitle=('Use your saved HP BIOS, load the latest or choose a local file.' if brand == 'HP'
+        title = f'{brand.upper()} BIOS PACKAGE' if self.model_download else 'BIOS RG .EXE EXTRACTOR'
+        super().__init__(title=title,
+                         subtitle=(f'Use your saved {brand} BIOS, load the latest or choose a local file.' if use_library
                                    else f'Choose the latest BIOS from {brand} or use a local update package.'),
                          accepted_exts=['.exe'], initial_dir=initial_dir, parent=parent)
         self._timer = QTimer(self)
@@ -553,7 +562,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         self._timer.timeout.connect(self._poll)
         self.finished.connect(self._finished)
         self._idle()
-        if brand == 'HP' and self.auto_btn.isEnabled():
+        if use_library and self.auto_btn.isEnabled():
             self._start_load(preload=True)
 
     def _add_source_options(self, layout):
@@ -673,7 +682,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             identity = self.provider.from_dmi(source[1])
             if preload:
                 from hp_bios_cache import saved_selection
-                saved = saved_selection(identity)
+                saved = saved_selection(identity, brand=self.brand)
                 if saved is None:
                     return
         except (ValueError, OSError) as error:
@@ -687,7 +696,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         self.auto_btn.setText('STOP AUTO LOAD')
         self.extract_btn.setEnabled(False)
         self._apply_extract_btn_style(False)
-        self._message('Verifying your saved HP BIOS…' if preload else f'Checking the {self.brand} catalog…')
+        self._message(f'Verifying your saved {self.brand} BIOS…' if preload else f'Checking the {self.brand} catalog…')
         self.bar.setRange(0, 0)
         self.bar.show()
         self._timer.start()
@@ -711,11 +720,15 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             elif kind == 'progress':
                 self.bar.setRange(0, 100)
                 self.bar.setValue(value)
-                stage = f'Downloading  {value}%' if value < 100 else f'Verifying file and {self.brand} signature…'
+                verify = 'Checking downloaded package…' if self.model_download else f'Verifying file and {self.brand} signature…'
+                stage = f'Downloading  {value}%' if value < 100 else verify
                 self._message(f'{self._release}\n{stage}')
             elif kind == 'error':
                 self._stop_job()
                 self._message(value, '#ffad91')
+            elif kind == 'exported':
+                self._stop_job()
+                self._message(f'Saved a copy: {value}', '#63e7bd')
             elif kind == 'ready':
                 self._stop_job()
                 workspace, path, package, board, from_cache = value
@@ -728,9 +741,24 @@ class HpRgExtractorDialog(ExtractorDropDialog):
                 self.auto_workspace = workspace
                 self.auto_package = package
                 super()._on_file_received(str(path))
+                if self.model_download:
+                    self.extract_btn.setText('SAVE COPY')
+                    self.extract_btn.setToolTip('Copy the original package without executing it.')
+                    prefix = 'Saved' if from_cache else 'Current'
+                    summary = f'{prefix} {self.brand} BIOS {package.version}  ·  {package.assurance}'
+                    self._saved_summary = summary if from_cache else ''
+                    self._idle()
+                    self._message(summary, '#63e7bd')
+                    if not from_cache:
+                        self.auto_btn.setText(f'{self.brand.upper()} BIOS LOADED')
+                        self.auto_btn.setEnabled(False)
+                    return
                 if from_cache:
                     version = package.version or package.number
-                    self._saved_summary = f'Saved HP BIOS  ·  {version}  ·  System ID {board}  ·  Verified'
+                    ids = board.split(' / ')
+                    label = 'Machine Type' if self.brand == 'Lenovo' else 'System ID'
+                    target = f'{label} {board}' if len(ids) == 1 else f'{len(ids)} matching {label}s'
+                    self._saved_summary = f'Saved {self.brand} BIOS  ·  {version}  ·  {target}  ·  Verified'
                     self._idle()
                     return
                 self._saved_summary = ''
@@ -744,7 +772,12 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             return
         if self.auto_workspace and os.path.normcase(os.path.abspath(path)) == os.path.normcase(self.selected_file):
             return
+        if self.model_download and not str(path).lower().endswith('.exe'):
+            self._message('For a local extraction, choose an EXE. Official downloads are save-only.', '#ffad91')
+            return
         self._stop_job()
+        self.extract_btn.setText('EXTRACT')
+        self.extract_btn.setToolTip('')
         self.auto_source = None
         self._saved_summary = ''
         if self.auto_workspace:
@@ -761,5 +794,31 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             self.extract_btn.setEnabled(False)
             self._apply_extract_btn_style(False)
             self._message('Package or target changed. Reopen the extractor.', '#ffad91')
+            return
+        if self.model_download and self.auto_package:
+            from pathlib import Path
+            from model_bios_download import copy_checked
+            folder = QFileDialog.getExistingDirectory(self, 'Save an unchanged package copy in…')
+            if not folder or not self._current():
+                return
+            source, package = Path(self.selected_file), self.auto_package
+            self._stop = stop = Event()
+            self._messages = messages = SimpleQueue()
+            self.extract_btn.setEnabled(False)
+            self.auto_btn.setEnabled(True)
+            self.auto_btn.setText('STOP COPYING')
+            self.bar.setRange(0, 0)
+            self.bar.show()
+            self._timer.start()
+            self._message('Checking the package before copying…')
+
+            def copy():
+                try:
+                    destination = copy_checked(package, source, folder, stop.is_set)
+                    messages.put(('exported', str(destination)))
+                except Exception as error:
+                    messages.put(('error', str(error)))
+
+            Thread(target=copy, name='r1-package-export', daemon=True).start()
             return
         super().accept()

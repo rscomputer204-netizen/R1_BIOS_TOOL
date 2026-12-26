@@ -1,6 +1,7 @@
 """Dell client BIOS lookup. Only public catalog and package paths leave the PC."""
 from dataclasses import dataclass, replace
 from datetime import date
+import os
 import re
 from urllib.error import HTTPError
 
@@ -259,13 +260,25 @@ def search(identity, cancelled=lambda: False):
     return ' / '.join(sorted(matches)), sorted(names), ordered
 
 
-def download(package, folder, cancelled=lambda: False, progress=lambda value: None):
-    match = EXE_PATH.fullmatch(package.url.removeprefix(BASE))
-    if not package.url.startswith(BASE) or not match or package.filename != match[1]:
+def package_filename(package):
+    """Use the same checked Dell filename for a fresh download and a saved copy."""
+    if (not isinstance(package, DellPackage) or not isinstance(package.url, str)
+            or not package.url.startswith(BASE)):
         raise DellError('Unexpected Dell BIOS download address.')
+    match = EXE_PATH.fullmatch(package.url[len(BASE):])
+    if (not match or package.filename != match[1]
+            or not isinstance(package.number, str) or not re.fullmatch('[a-zA-Z0-9]{4,12}', package.number)
+            or not isinstance(package.version, str) or not package.version.strip()
+            or (hasattr(os.path, 'isreserved') and os.path.isreserved(package.filename))):
+        raise DellError('Invalid Dell BIOS package metadata.')
+    return match[1]
+
+
+def download(package, folder, cancelled=lambda: False, progress=lambda value: None):
+    filename = package_filename(package)
 
     def fetch(address):
         return _download_verified(replace(package, url=address), folder, cancelled,
-                                  progress, 'Dell', package.filename)
+                                  progress, 'Dell', filename)
 
     return _official_request(package.url, fetch, cancelled, f'BIOS {package.number}')

@@ -78,6 +78,7 @@ from PySide6.QtWidgets import QInputDialog
 from performance_tracker import tracker
 import time
 from dmi_extractor import DMIExtractor
+import surface_identity
 from bios_region_fixer import BIOSRegionFixer
 from hp_repair_tool import HPBIOSRepairer
 from language_manager import lm, t
@@ -337,6 +338,7 @@ class HexTableModel(QAbstractTableModel):
             self.document = data
         else:
             self.document = FirmwareDocument(data=data)
+        self._identify_surface()
             
         self.regions = []
         self._region_starts = []
@@ -360,6 +362,17 @@ class HexTableModel(QAbstractTableModel):
     def _on_bookmarks_changed(self, doc):
         if doc == self.document:
             self.layoutChanged.emit()
+
+    def _identify_surface(self):
+        # Also cover files dropped directly onto a hex tab and watcher reloads.
+        # A profile comes from the actual buffer, never the previous tab's label.
+        document = self.document
+        if not document.size or hasattr(document, 'surface_info'):
+            return
+        document.surface_info = surface_identity.identify(document.data)
+        if document.surface_info:
+            document.detected_brand = surface_identity.BRAND
+            document.is_read_only = True
 
     def set_regions(self, regions_map):
         self.regions = []
@@ -401,6 +414,7 @@ class HexTableModel(QAbstractTableModel):
             self.document = data
         else:
             self.document = FirmwareDocument(data=data)
+        self._identify_surface()
         self.endResetModel()
 
     def get_data(self):
@@ -2840,7 +2854,10 @@ class HexEditorTab(QWidget):
             main_win = self.window()
             if hasattr(main_win, 'toggle_tab_read_only'):
                 main_win.toggle_tab_read_only(self)
-        menu.addAction(ro_text, _toggle_ro)
+        if getattr(doc, 'surface_info', None):
+            menu.addAction('Surface · read-only backup').setEnabled(False)
+        else:
+            menu.addAction(ro_text, _toggle_ro)
         
         menu.exec(self.hex_view.viewport().mapToGlobal(pos))
 
@@ -4698,7 +4715,8 @@ class DmiValueText(QTextEdit):
         win = self.window()
         download_action = None
         if self is getattr(win, 'dmi_lbl_model', None):
-            for brand in ('HP', 'Dell', 'Lenovo'):
+            from hp_bios_cache import SUPPORTED_BRANDS
+            for brand in SUPPORTED_BRANDS:
                 if win._bios_available(brand):
                     download_action = menu.addAction(f'Download {brand} BIOS…')
                     break
@@ -4749,6 +4767,8 @@ class DmiSerialLabel(DmiValueText):
         return "HP"
 
     _BRAND_PORTALS = [
+        ('SURFACE', 'Microsoft Surface Support', 'support.microsoft.com',
+         surface_identity.SUPPORT, surface_identity.SUPPORT, 'support.microsoft.com'),
         ("DELL",    "Dell Support",     "dell.com/support",        "https://www.dell.com/support/home/en-us",                  "https://www.dell.com/support/home/en-us/product-support/servicetag/{serial}/drivers", "dell.com/support"),
         ("LENOVO",  "Lenovo Support",   "pcsupport.lenovo.com",    "https://pcsupport.lenovo.com/us/en/",                      "https://pcsupport.lenovo.com/us/en/search?query={serial}",                           "pcsupport.lenovo.com"),
         ("ACER",    "Acer Support",     "acer.com/support",        "https://www.acer.com/us-en/support/drivers-and-manuals",   "https://www.acer.com/us-en/support/drivers-and-manuals?search={serial}",             "acer.com"),
@@ -4874,7 +4894,8 @@ class DmiSerialLabel(DmiValueText):
         copy_act = menu.addAction(f"Copy Serial ({text})")
         portal_act = menu.addAction(f"Open {portal['name']} ({portal['domain']} - Paste Serial)")
         hp_partsurfer_act = download_act = None
-        vendor = {'HP': 'HP', 'DELL': 'Dell', 'LENOVO': 'Lenovo'}.get(portal['key'])
+        from hp_bios_cache import SUPPORTED_BRANDS
+        vendor = next((name for name in SUPPORTED_BRANDS if name.upper() == portal['key']), None)
         google_site_act = direct_act = asus_laptop_act = google_act = None
         if portal["key"] == "HP":
             hp_partsurfer_act = menu.addAction("Open HP PartSurfer (partsurfer.hp.com - Paste Serial)")
@@ -4966,6 +4987,11 @@ class _DmiWheelFilter(QObject):
         return super().eventFilter(obj, event)
 
 
+_BIOS_OPEN_EXTENSIONS = frozenset({
+    '.bin', '.rom', '.fd', '.cap', '.bak', '.exe', '.pfs', '.pkg', '.sbk', '.sbi', '.msdm',
+})
+
+
 class BiosServiceTool(QMainWindow):
     mea_output_signal = Signal(list, list)
     progress_signal = Signal(int)
@@ -4980,7 +5006,7 @@ class BiosServiceTool(QMainWindow):
     rg_exe_files_ready = Signal(object)  # Passes extracted file list to main thread
     all_rg_matches_ready = Signal(object)  # Passes multi-region match dict to main thread for dialog
     trigger_rg_save_dialog = Signal(str)  # Triggers save dialog from background thread with pre-filled name
-    brand_tools_signal = Signal(str)  # Dispatches brand tools update to main GUI thread
+    bios_loaded_signal = Signal(object, str, object)  # Request, detected brand and corresponding image
 
     @property
     def hex_model(self):
@@ -5002,6 +5028,7 @@ class BiosServiceTool(QMainWindow):
         tab = HexEditorTab(data, self)
         tab.log_signal.connect(self.log_to_terminal)
         tab.file_path = file_path
+        tab.hex_model.modelReset.connect(self._sync_logo_buttons)
         tab._base_title = title
         # Sync theme state to the model
         if hasattr(self, 'is_light_mode'):
@@ -5054,10 +5081,33 @@ class BiosServiceTool(QMainWindow):
         else:
             w = self.hex_tabs.currentWidget()
             if hasattr(w, 'hex_model'):
+                if getattr(w.hex_model.document, 'surface_info', None):
+                    # Closing the last tab empties, rather than removes, its editor.
+                    # Drop the old source before modelReset re-evaluates actions.
+                    w.file_path = None
+                    self.current_bios_file = None
+                    self._bios_load_request = None
+                    self.current_regions_map = {}
+                    w._base_title = 'Main BIOS'
+                    self.hex_tabs.setTabText(0, w._base_title)
+                    w.mark_clean()
                 w.hex_model.set_data(b"")
 
+    @Slot(object, str, object)
+    def _on_bios_loaded(self, request, brand, data):
+        # Keep detection and bytes together. A late worker must not attach a brand
+        # action to the next backup, even if the user reopened the same path.
+        if request is not self._bios_load_request or request[0] != self.current_bios_file:
+            return
+        self._bios_load_request = None
+        self._on_hex_data_received(data, detected_brand=brand)
+        if not self._surface_locked():
+            if hasattr(self, 'dmi_lbl_brand'):
+                self.dmi_lbl_brand.setText(brand)
+            self._update_brand_tools(brand)
+
     @Slot(object)
-    def _on_hex_data_received(self, data):
+    def _on_hex_data_received(self, data, *, detected_brand=None):
         file_title = os.path.basename(self.current_bios_file) if hasattr(self, 'current_bios_file') and self.current_bios_file else "Main BIOS"
         file_path = getattr(self, 'current_bios_file', None)
 
@@ -5080,6 +5130,12 @@ class BiosServiceTool(QMainWindow):
             idx = self.hex_tabs.indexOf(w)
             if idx >= 0:
                 self.hex_tabs.setTabText(idx, file_title)
+
+        # A staged DMI profile is not evidence about the active firmware.
+        document = self.hex_model.document
+        if not getattr(document, 'surface_info', None):
+            document.detected_brand = detected_brand if detected_brand != 'Surface' else None
+        self._sync_logo_buttons()
 
         # Feed firmware data to Body Viewer
         if hasattr(self, 'body_viewer') and file_path:
@@ -5124,6 +5180,7 @@ class BiosServiceTool(QMainWindow):
        
         
         self.current_bios_file = None
+        self._bios_load_request = None
         self.current_regions_map = {}
         # Determine writable log file and workspace directory safely
         root_dir = get_app_root()
@@ -5201,7 +5258,7 @@ class BiosServiceTool(QMainWindow):
         self.module_buttons_signal.connect(self.enable_module_buttons)
         self.dmi_update_signal.connect(self._on_dmi_update)
         self.dmi_details_signal.connect(self._on_dmi_details_update)
-        self.brand_tools_signal.connect(self._update_brand_tools)
+        self.bios_loaded_signal.connect(self._on_bios_loaded)
         self.rg_exe_files_ready.connect(self._show_rg_exe_selection_dialog)
         self.all_rg_matches_ready.connect(self._show_all_rg_matches_dialog)
         self.trigger_rg_save_dialog.connect(self._open_rg_save_dialog)
@@ -6336,12 +6393,14 @@ class BiosServiceTool(QMainWindow):
         has_serial = _is_valid_dmi_value(serial_text)
 
         # Enabled if Model exists OR Serial exists (or both). Brand alone is NOT enough!
-        can_save = has_model or has_serial
+        can_save = (has_model or has_serial) and not self._surface_locked()
         self.btn_save_dmi.setEnabled(can_save)
 
     @Slot(str, str, str, str, str)
     def _on_dmi_update(self, brand, model, platform, mac, serial):
         """Slot: receives summary DMI strings from background thread and updates UI dynamically."""
+        if self._surface_locked():
+            return
         if hasattr(self, 'dmi_lbl_brand'):
             details = {}
             if self._is_valid_dmi_text(model):
@@ -6363,6 +6422,8 @@ class BiosServiceTool(QMainWindow):
     @Slot(object)
     def _on_dmi_details_update(self, payload):
         """Slot: receives full DMI details dict from background thread and builds dynamic boxes."""
+        if self._surface_locked():
+            return
         if not isinstance(payload, dict) or not hasattr(self, 'dmi_lbl_brand'):
             return
         brand = payload.get("brand", "Unknown")
@@ -6373,11 +6434,116 @@ class BiosServiceTool(QMainWindow):
         self._refresh_save_dmi_state()
         self._update_brand_tools(brand)
 
+    def _surface_locked(self):
+        return getattr(self, '_surface_active', False)
+
+    def _surface_controls(self, active):
+        """Keep unsupported operations out of the Surface path, including late UI refreshes."""
+        previous = self._surface_locked()
+        self._surface_active = active
+        self.btn_surface_info.setVisible(active)
+        self.btn_surface_info.setEnabled(active and self._bios_load_request is None)
+        if active and getattr(self, 'is_auto_saving', False):
+            self.auto_save_timer.stop()
+            self.is_auto_saving = False
+            self.btn_save.setText('SAVE')
+            self.btn_save.setStyleSheet('')
+        if not active and not previous:
+            return
+        if active:
+            if not previous:
+                self._surface_previous = {}
+            for name in (
+                'btn_smart_me_fix', 'btn_dmi_migrate', 'btn_password_remove', 'btn_save_fix',
+                'btn_auto_patch', 'btn_apply_dmi', 'btn_load_dmi', 'btn_save_dmi', 'btn_save',
+            ):
+                button = getattr(self, name, None)
+                if button is not None:
+                    self._surface_previous.setdefault(name, (button.isEnabled(), button.toolTip()))
+                    button.setEnabled(False)
+                    button.setToolTip('Unavailable for Surface. Identification and image preview are read-only.')
+            from surface_repair import available
+            document = self._logo_document('Surface')
+            eligible = document is not None and available(document.data, document.surface_info)
+            blocked = 'Requires a matching 16 MiB Surface model and flash descriptor.'
+            for button, description in (
+                (self.btn_smart_me_fix, 'Review an Intel ME rebuild and export a new copy'),
+                (self.btn_dmi_migrate, 'Check BIOS code volumes and restore a matching copy'),
+            ):
+                button.setEnabled(eligible)
+                button.setToolTip(description if eligible else blocked)
+            self.btn_smart_me_fix.setText('SURFACE ME CLEAN')
+            self.btn_dmi_migrate.setText('SURFACE RG FIX')
+            self.btn_password_remove.setText('SURFACE PASS REMOVE')
+            self.btn_extract_dmi.setText('SURFACE DMI EX')
+            self.btn_apply_patches.setText('SURFACE V TEST')
+            self.btn_save_fix.setText('SURFACE SAVE && FIX')
+            self.btn_auto_patch.setText('SURFACE AUTO PATCH')
+            self.btn_extract_dmi.setEnabled(self._bios_load_request is None)
+            self.btn_apply_patches.setEnabled(self._bios_load_request is None)
+            self.label_main.setText('SURFACE  /  COPY ONLY')
+        else:
+            for name, (enabled, tooltip) in self._surface_previous.items():
+                button = getattr(self, name)
+                button.setEnabled(enabled)
+                button.setToolTip(tooltip)
+            self._surface_previous.clear()
+            self.btn_apply_patches.setText('BIOS V TEST')
+            self.btn_save_fix.setText(t('btn_save_fix', 'SAVE && FIX'))
+            self.btn_auto_patch.setText('AUTO PATCH')
+            self.label_main.setText(t('section_action_engine', '── ACTION ENGINE ──'))
+
+    def _surface_details(self):
+        document = self._logo_document('Surface')
+        info = getattr(document, 'surface_info', None)
+        if not info:
+            return {}
+        return info.details(DMIExtractor.detect_platform(document.data))
+
+    def _show_surface_details(self):
+        details = self._surface_details()
+        if details and hasattr(self, 'dmi_form_layout'):
+            self._populate_dmi_panel('Surface', details=details)
+        return details
+
+    def _open_surface_service(self, mode):
+        from brands.microsoft import SurfaceRepairDialog
+        from surface_repair import available
+
+        document = self._logo_document('Surface')
+        if document is None or not available(document.data, document.surface_info):
+            return
+        dialog = SurfaceRepairDialog(self, mode, document, lambda: self._logo_document('Surface'))
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    @Slot()
+    def open_surface_info(self):
+        details = self._show_surface_details()
+        if not details:
+            return
+        document = self._logo_document('Surface')
+        from brands.microsoft import SurfaceInfoDialog
+        dialog = SurfaceInfoDialog(self, details, document.size)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     @Slot(str)
     def _update_brand_tools(self, dmi_brand):
         """Dynamically rename sidebar action buttons based on DMI brand."""
         if hasattr(self, 'brand_tools_group'):
             self.brand_tools_group.hide()
+
+        # Do not let late DMI results or a profile override a verified Surface tab.
+        if self._surface_locked():
+            self._surface_controls(True)
+            return
+        if dmi_brand == 'Surface':
+            return
 
         # Unknown / empty brand: reset button labels
         if not dmi_brand or dmi_brand in ("N/A", "Unknown", "", "Detecting..."):
@@ -6421,6 +6587,111 @@ class BiosServiceTool(QMainWindow):
             self.btn_save_fix.setEnabled(True)
         if hasattr(self, 'btn_apply_patches'):
             self.btn_apply_patches.setEnabled(True)
+
+    def _logo_document(self, brand=None):
+        # Only the active tab's completed load is authoritative. A late worker,
+        # filename hint or imported DMI profile must never select the gallery.
+        tab = self.hex_tabs.currentWidget() if hasattr(self, 'hex_tabs') else None
+        if not tab or self._bios_load_request is not None:
+            return None
+        document = tab.hex_model.document
+        detected = getattr(document, 'detected_brand', None)
+        if not document.size or detected not in self._logo_buttons:
+            return None
+        return document if brand is None or detected == brand else None
+
+    @Slot()
+    def _sync_logo_buttons(self):
+        document = self._logo_document()
+        active = document.detected_brand if document is not None else None
+        for brand, button in self._logo_buttons.items():
+            button.setEnabled(active == brand)
+            button.setVisible(active == brand)
+
+        was_surface = self._surface_locked()
+        if self._bios_load_request is not None:
+            if was_surface:
+                self._surface_controls(True)
+            return
+        if active == 'Surface':
+            self._surface_controls(True)
+            self._bios_dmi_source = None
+            self.cached_dmi_info = None
+            self.staged_dmi_profile = None
+            self._show_surface_details()
+        elif was_surface:
+            self._surface_controls(False)
+            current = self.hex_tabs.currentWidget()
+            document = current.hex_model.document if current else None
+            brand = getattr(document, 'detected_brand', None) or 'Unknown'
+            if hasattr(self, 'dmi_form_layout'):
+                self._populate_dmi_panel(brand, default_mode=True)
+            self._update_brand_tools(brand)
+            self.enable_module_buttons({})
+            if hasattr(self, 'btn_save_dmi'):
+                self.btn_save_dmi.setEnabled(False)
+                self.btn_apply_dmi.setEnabled(False)
+
+    # Older callers can request an HP refresh without bypassing the tab check.
+    def _sync_hp_logo_button(self):
+        self._sync_logo_buttons()
+
+    def _hp_logo_document(self):
+        return self._logo_document('HP')
+
+    @Slot()
+    def open_hp_logo_preview(self):
+        self._open_logo_preview('HP')
+
+    @Slot()
+    def open_lenovo_logo_preview(self):
+        self._open_logo_preview('Lenovo')
+
+    @Slot()
+    def open_dell_logo_preview(self):
+        self._open_logo_preview('Dell')
+
+    @Slot()
+    def open_asus_logo_preview(self):
+        self._open_logo_preview('ASUS')
+
+    @Slot()
+    def open_acer_logo_preview(self):
+        self._open_logo_preview('Acer')
+
+    @Slot()
+    def open_surface_logo_preview(self):
+        self._open_logo_preview('Surface')
+
+    def _open_logo_preview(self, brand):
+        document = self._logo_document(brand)
+        if document is None:
+            self._sync_logo_buttons()
+            return
+        title = f'{brand} Boot Logo'
+        try:
+            from firmware_logo_core import MAX_INPUT
+            from hp_logo_preview import (
+                AcerLogoPreview, ASUSLogoPreview, DellLogoPreview, HPLogoPreview, LenovoLogoPreview,
+                SurfaceLogoPreview,
+            )
+        except ImportError as exc:
+            QMessageBox.warning(self, title, f'Logo scanner unavailable: {exc}')
+            return
+        if document.size > MAX_INPUT:
+            QMessageBox.information(self, title, f'Choose a BIOS backup up to {MAX_INPUT >> 20} MiB.')
+            return
+        # Freeze the exact editor bytes, not a potentially changed file on disk.
+        dialog_type = {
+            'HP': HPLogoPreview, 'Lenovo': LenovoLogoPreview,
+            'Dell': DellLogoPreview, 'ASUS': ASUSLogoPreview, 'Acer': AcerLogoPreview,
+            'Surface': SurfaceLogoPreview,
+        }[brand]
+        preview = dialog_type(self, data=bytes(document.data))
+        try:
+            preview.exec()
+        finally:
+            preview.deleteLater()
 
     def setup_sidebar(self, layout):
         # Ã¢â€â‚¬Ã¢â€â‚¬ Outer container frame (the full sidebar, fixed width) Ã¢â€â‚¬Ã¢â€â‚¬
@@ -6526,6 +6797,51 @@ class BiosServiceTool(QMainWindow):
         self.btn_extract_dmi.clicked.connect(self.extract_dmi_handler)
         self.btn_extract_dmi.setStyleSheet(cyber_btn_style)
 
+        self.btn_surface_info = QPushButton('SURFACE INFO')
+        self.btn_surface_info.setObjectName('SurfaceInfo')
+        self.btn_surface_info.setToolTip('Show the model, identification evidence and official Microsoft support')
+        self.btn_surface_info.clicked.connect(self.open_surface_info)
+        self.btn_surface_info.setEnabled(False)
+        self.btn_surface_info.hide()
+        self.btn_surface_boot_logo = QPushButton('SURFACE BOOT LOGO')
+        self.btn_hp_boot_logo = QPushButton("HP BOOT LOGO")
+        self.btn_lenovo_boot_logo = QPushButton("LENOVO BOOT LOGO")
+        self.btn_dell_boot_logo = QPushButton("DELL BOOT LOGO")
+        self.btn_asus_boot_logo = QPushButton("ASUS BOOT LOGO")
+        self.btn_acer_boot_logo = QPushButton("ACER BOOT LOGO")
+        self._logo_buttons = {
+            'HP': self.btn_hp_boot_logo,
+            'Lenovo': self.btn_lenovo_boot_logo,
+            'Dell': self.btn_dell_boot_logo,
+            'ASUS': self.btn_asus_boot_logo,
+            'Acer': self.btn_acer_boot_logo,
+            'Surface': self.btn_surface_boot_logo,
+        }
+        logo_style = cyber_btn_style + """
+            QPushButton#HpBootLogo:enabled:!hover, QPushButton#LenovoBootLogo:enabled:!hover,
+            QPushButton#DellBootLogo:enabled:!hover, QPushButton#AsusBootLogo:enabled:!hover,
+            QPushButton#AcerBootLogo:enabled:!hover, QPushButton#SurfaceBootLogo:enabled:!hover,
+            QPushButton#SurfaceInfo:enabled:!hover {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #14383e, stop:1 #192930);
+                color: #79f2df;
+                border: 1px solid #30716f;
+                border-left: 3px solid #5ce4ce;
+            }
+        """
+        for brand, button in self._logo_buttons.items():
+            button.setObjectName(f'{brand.title()}BootLogo')
+            button.setToolTip(f'Browse {brand} logos and icons, edit labels and export images without writing to the BIOS')
+            button.setStyleSheet(logo_style)
+            button.setEnabled(False)
+            button.hide()
+        self.btn_hp_boot_logo.clicked.connect(self.open_hp_logo_preview)
+        self.btn_lenovo_boot_logo.clicked.connect(self.open_lenovo_logo_preview)
+        self.btn_dell_boot_logo.clicked.connect(self.open_dell_logo_preview)
+        self.btn_asus_boot_logo.clicked.connect(self.open_asus_logo_preview)
+        self.btn_acer_boot_logo.clicked.connect(self.open_acer_logo_preview)
+        self.btn_surface_boot_logo.clicked.connect(self.open_surface_logo_preview)
+        self.btn_surface_info.setStyleSheet(logo_style)
+
         self.btn_password_remove = QPushButton("PASSWORD REMOVE")
         self.btn_password_remove.setEnabled(True)
         self.btn_password_remove.clicked.connect(self.open_password_remove_dialog)
@@ -6579,9 +6895,12 @@ class BiosServiceTool(QMainWindow):
         self.label_tools.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         sidebar_layout.addWidget(self.label_main)
+        sidebar_layout.addWidget(self.btn_surface_info)
         sidebar_layout.addWidget(self.btn_smart_me_fix)
         sidebar_layout.addWidget(self.btn_dmi_migrate)
         sidebar_layout.addWidget(self.btn_extract_dmi)
+        for button in self._logo_buttons.values():
+            sidebar_layout.addWidget(button)
         sidebar_layout.addWidget(self.btn_password_remove)
         sidebar_layout.addWidget(self.btn_apply_patches)
 
@@ -6718,6 +7037,12 @@ class BiosServiceTool(QMainWindow):
 
     def _on_hex_tab_switched(self, idx: int):
         """Re-evaluates hex header search for newly active tab."""
+        if self._bios_load_request is None and hasattr(self, 'hex_tabs'):
+            tab = self.hex_tabs.currentWidget()
+            if self._surface_locked() or (tab and getattr(tab.hex_model.document, 'surface_info', None)):
+                self.current_bios_file = getattr(tab, 'file_path', None)
+                self._bios_dmi_source = None
+        self._sync_logo_buttons()
         if hasattr(self, 'hex_search_input') and self.hex_search_input.text().strip():
             self._run_hex_header_search(select_first=False)
         else:
@@ -7144,6 +7469,9 @@ class BiosServiceTool(QMainWindow):
         if hasattr(self, 'label_tools'):
             self.label_tools.setText(t("section_utilities"))
             
+        if self._surface_locked():
+            self._update_brand_tools('Surface')
+
         # Content toolbar buttons (Text only, Driver style)
         self.btn_open.setText("OPEN")
         self.btn_open.setToolTip(t("btn_open", "OPEN BIOS"))
@@ -7549,6 +7877,8 @@ class BiosServiceTool(QMainWindow):
         """Toggle read-only status on a tab's document."""
         if not hasattr(tab, 'hex_model'): return
         doc = tab.hex_model.document
+        if getattr(doc, 'surface_info', None):
+            return
         doc.is_read_only = not doc.is_read_only
         state = "Read-Only" if doc.is_read_only else "Editable"
         self.log_to_terminal(f"[INFO] Tab '{tab._base_title}' is now {state}")
@@ -7569,6 +7899,9 @@ class BiosServiceTool(QMainWindow):
 
     @Slot(dict)
     def enable_module_buttons(self, firmware_regions):
+        if self._surface_locked():
+            self._surface_controls(True)
+            return
         has_file = bool(self.current_bios_file)
         
         # Core Action buttons are always enabled whenever a BIOS file is loaded
@@ -7594,6 +7927,8 @@ class BiosServiceTool(QMainWindow):
         auto-selects firmware, runs FIT, verifies with MEA,
         and delivers to TESTING_AREA/FINAL BIOS.
         """
+        if self._surface_locked():
+            return
         if not self.current_bios_file:
             self.log_to_terminal("[ERROR] No BIOS file is currently loaded.")
             return
@@ -7708,6 +8043,9 @@ class BiosServiceTool(QMainWindow):
         except: pass
 
     def smart_me_fix_handler(self):
+        if self._surface_locked():
+            self._open_surface_service('me')
+            return
         from PySide6.QtWidgets import QMenu
         from PySide6.QtGui import QAction
         
@@ -7836,7 +8174,13 @@ class BiosServiceTool(QMainWindow):
             
             # Determine target file to auto-load: prioritize repaired file, then current file
             target_file = None
-            if hasattr(self, 'last_repaired_file') and self.last_repaired_file and os.path.exists(self.last_repaired_file):
+            if self._surface_locked():
+                tab = self.hex_tabs.currentWidget()
+                target_file = getattr(tab, 'file_path', None)
+                if not target_file or not os.path.isfile(target_file):
+                    QMessageBox.information(self, 'Surface V Test', 'Open a local Surface backup first.')
+                    return
+            elif hasattr(self, 'last_repaired_file') and self.last_repaired_file and os.path.exists(self.last_repaired_file):
                 target_file = self.last_repaired_file
             elif hasattr(self, 'current_bios_file') and self.current_bios_file and os.path.exists(self.current_bios_file):
                 target_file = self.current_bios_file
@@ -7854,6 +8198,8 @@ class BiosServiceTool(QMainWindow):
             self.log_to_terminal(f"[ERROR] Failed to launch BIOS V TEST: {e}")
 
     def save_and_fix_handler(self):
+        if self._surface_locked():
+            return
         self.log_to_terminal("[ACTION] SAVE && FIX triggered. Recalculating Checksums...")
         
         if not self.current_bios_file:
@@ -8014,6 +8360,8 @@ class BiosServiceTool(QMainWindow):
         threading.Thread(target=_run_pass_remove, daemon=True).start()
 
     def dmi_migrate_click_handler(self):
+        if self._surface_locked():
+            return
         self.log_to_terminal("[INFO] MIGRATE DMI button clicked")
         if not self.current_bios_file:
             self.log_to_terminal("[WARNING] No BIOS file loaded")
@@ -8140,6 +8488,9 @@ class BiosServiceTool(QMainWindow):
 
     def bios_rg_fix_handler(self):
         """Show options for BIOS RG Fix."""
+        if self._surface_locked():
+            self._open_surface_service('rg')
+            return
         from PySide6.QtGui import QAction
         from PySide6.QtWidgets import QMenu
 
@@ -8413,6 +8764,8 @@ class BiosServiceTool(QMainWindow):
 
     def run_bios_rg_exe(self):
         """New V1 Pipeline for extracting and replacing BIOS region from vendor EXEs."""
+        if self._surface_locked():
+            return
         from extractor_dialog import HpRgExtractorDialog
         from rg_engine.extractor import extract_bios_package, list_extracted_files
         from rg_engine.ui import ExtractedFileListDialog
@@ -8429,8 +8782,9 @@ class BiosServiceTool(QMainWindow):
                 init_dir = bios_dir
 
         displayed = self.dmi_lbl_brand.text().strip().upper()
-        fallback = {'LENOVO': 'Lenovo', 'DELL': 'Dell'}.get(displayed, 'HP')
-        brand = next((b for b in ('HP', 'Dell', 'Lenovo') if self._bios_available(b)), fallback)
+        from hp_bios_cache import SUPPORTED_BRANDS
+        fallback = next((b for b in SUPPORTED_BRANDS if b.upper() == displayed), 'HP')
+        brand = next((b for b in SUPPORTED_BRANDS if self._bios_available(b)), fallback)
         dialog = HpRgExtractorDialog(parent=self, initial_dir=init_dir, brand=brand)
         try:
             if dialog.exec() != QDialog.Accepted or not dialog.selected_file:
@@ -8438,6 +8792,9 @@ class BiosServiceTool(QMainWindow):
                 return
             exe_path = dialog.selected_file
             package = dialog.auto_package
+            if brand in ('ASUS', 'Acer') and package is not None:
+                # Official model downloads are save-only, never installer inputs.
+                return
             workspace = dialog.auto_workspace
             dialog.auto_workspace = None
             source = dialog.auto_source if package else None
@@ -8581,6 +8938,8 @@ class BiosServiceTool(QMainWindow):
 
     def open_password_remove_dialog(self):
         """Open the PasswordRemoverDialog for automated multi-brand password removal."""
+        if self._surface_locked():
+            return
         current_file = getattr(self, 'current_bios_file', None)
         if current_file and os.path.exists(current_file):
             current_file = os.path.abspath(current_file)
@@ -8600,6 +8959,8 @@ class BiosServiceTool(QMainWindow):
 
     def open_auto_patch_dialog(self):
         """Open the AutoPatchDialog for dynamic cloud-synced BIOS problem solving."""
+        if self._surface_locked():
+            return
         current_file = getattr(self, 'current_bios_file', None)
         if current_file and os.path.exists(current_file):
             current_file = os.path.abspath(current_file)
@@ -8622,6 +8983,11 @@ class BiosServiceTool(QMainWindow):
             self.log_to_terminal(f"<font color='#f87171'>[ERROR] Failed to open AutoPatch dialog: {e}</font>")
 
     def extract_dmi_handler(self):
+        if self._surface_locked():
+            details = self._show_surface_details()
+            if details:
+                self.log_to_terminal(f"[Surface] {details['Identification']}. Read-only information refreshed.")
+            return
         self.log_to_terminal("[ACTION] Extracting DMI Information...")
         if not self.current_bios_file:
             self.log_to_terminal("[WARNING] No BIOS file loaded")
@@ -8742,6 +9108,8 @@ class BiosServiceTool(QMainWindow):
 
     def save_dmi_handler(self):
         """Saves current DMI fields, offsets, and hardware signature into a reusable mapping file."""
+        if self._surface_locked():
+            return
         if not self.current_bios_file or not os.path.exists(self.current_bios_file):
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "No BIOS File", "Please load a BIOS file first!")
@@ -8889,6 +9257,8 @@ class BiosServiceTool(QMainWindow):
 
     def load_dmi_handler(self):
         """Loads a DMI mapping file, verifies Safety Signature against open BIOS, and stages injection."""
+        if self._surface_locked():
+            return
         from PySide6.QtWidgets import QFileDialog, QMessageBox
         file_path, _ = QFileDialog.getOpenFileName(
             self,
@@ -9013,6 +9383,8 @@ class BiosServiceTool(QMainWindow):
 
     def apply_dmi_handler(self):
         """Applies staged DMI fields into the current BIOS file at the exact offsets."""
+        if self._surface_locked():
+            return
         if not self.staged_dmi_profile:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "No Profile Loaded", "Please LOAD a DMI profile first!")
@@ -9161,6 +9533,7 @@ class BiosServiceTool(QMainWindow):
 
     def reset_application_state(self):
         """Resets the entire application to its initial state."""
+        self._bios_load_request = None
         self.current_bios_file = None
         self.current_regions_map = {}
         if hasattr(self, 'hex_tabs') and self.hex_tabs.count() > 0:
@@ -9256,7 +9629,7 @@ class BiosServiceTool(QMainWindow):
             self,
             "Open BIOS File",
             self.last_directory,
-            "All Supported Files (*.bin *.rom *.fd *.cap *.exe *.pfs *.pkg *.sbk *.sbi *.msdm);;BIOS Dumps (*.bin *.rom *.fd *.cap);;Update Packages (*.exe *.pfs *.pkg);;All Files (*)"
+            "All Supported Files (*.bin *.rom *.fd *.cap *.bak *.exe *.pfs *.pkg *.sbk *.sbi *.msdm);;BIOS Dumps (*.bin *.rom *.fd *.cap *.bak);;Update Packages (*.exe *.pfs *.pkg);;All Files (*)"
         )
 
         if file_path:
@@ -9274,9 +9647,8 @@ class BiosServiceTool(QMainWindow):
         if not file_path or not os.path.exists(file_path):
             return
 
-        allowed_extensions = {'.bin', '.rom', '.fd', '.cap', '.exe', '.pfs', '.pkg', '.sbk', '.sbi', '.msdm'}
         _, ext = os.path.splitext(file_path)
-        if ext.lower() not in allowed_extensions:
+        if ext.lower() not in _BIOS_OPEN_EXTENSIONS:
             # Let standard validator display invalid format dialog
             self.load_bios_file(file_path)
             return
@@ -9423,11 +9795,10 @@ class BiosServiceTool(QMainWindow):
             self.loading_overlay.stop()
 
     def load_bios_file(self, file_path):
-        allowed_extensions = {'.bin', '.rom', '.fd', '.cap', '.exe', '.pfs', '.pkg', '.sbk', '.sbi', '.msdm'}
         _, ext = os.path.splitext(file_path)
         ext = ext.lower()
         
-        if ext not in allowed_extensions:
+        if ext not in _BIOS_OPEN_EXTENSIONS:
             self.log_to_terminal(f"[ERROR] Invalid file format: '{ext}'.")
             msg = QMessageBox(self)
             msg.setIcon(QMessageBox.Icon.Warning)
@@ -9448,6 +9819,9 @@ class BiosServiceTool(QMainWindow):
         self.overlay_log_signal.emit(f"Ingesting {os.path.basename(file_path)}...")
 
         self.current_bios_file = str(file_path)
+        request = (self.current_bios_file, object())
+        self._bios_load_request = request
+        self._sync_logo_buttons()
         
         # Track the true source directory where the user opened their original BIOS dump from
         try:
@@ -9545,11 +9919,6 @@ class BiosServiceTool(QMainWindow):
                 from dmi_extractor import DMIExtractor
                 brand = DMIExtractor.detect_brand(raw_data, file_path=file_path)
                 
-                # Instantly reflect brand on UI safely via QueuedConnection & dispatch brand tools
-                if hasattr(self, 'dmi_lbl_brand'):
-                    QMetaObject.invokeMethod(self.dmi_lbl_brand, "setText", Qt.ConnectionType.QueuedConnection, Q_ARG(str, brand))
-                self.brand_tools_signal.emit(brand)
-                
                 self.log_to_terminal(f"[INFO] Auto-Detected Brand: {brand}")
                 self.overlay_log_signal.emit(f"Brand: {brand}")
 
@@ -9557,7 +9926,7 @@ class BiosServiceTool(QMainWindow):
                 self.progress_signal.emit(45)
                 self.status_text_signal.emit("Loading Hex Engine...")
                 self.overlay_log_signal.emit("Mapping Hex buffer...")
-                self.hex_data_signal.emit(raw_data)
+                self.bios_loaded_signal.emit(request, brand, raw_data)
                 self.log_to_terminal("[INFO] Hex data loaded to viewer (Deep analysis starting...)")
 
                 # Step 4: SPI & Firmware Descriptor Parsing
@@ -9772,6 +10141,8 @@ class BiosServiceTool(QMainWindow):
     @Slot(int)
     def start_auto_save_countdown_with_delay(self, seconds=4):
         """Starts the auto-save countdown with a specific duration."""
+        if self._surface_locked():
+            return
         if self.is_auto_saving:
             return
             
@@ -9805,6 +10176,8 @@ class BiosServiceTool(QMainWindow):
 
     def save_bios_changes(self):
         # Stop auto-save if user clicks manually or timer triggered
+        if self._surface_locked():
+            return
         if self.is_auto_saving:
             self.auto_save_timer.stop()
             self.is_auto_saving = False

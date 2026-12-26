@@ -2,6 +2,8 @@ import os
 import re
 import struct
 
+import surface_identity
+
 try:
     from hp_dmi_extractor import HPDMIExtractor as _HPDMIExtractor
     _HP_TARGETED_AVAILABLE = True
@@ -35,7 +37,7 @@ except ImportError:
 class DMIExtractor:
     # Expert-guided labels
     BRAND_SIGNATURES = {
-        "Dell": [b"Service Tag", b"Dell Inc.", b"OptiPlex", b"Latitude", b"Precision", b"Alienware", b"Vostro", b"XPS"],
+        "Dell": [b"Service Tag", b"Dell Inc.", b"OptiPlex", b"Latitude", b"Precision", b"Alienware", b"Vostro"],
         # HP GUID signature: 20AB3EB1-3C8F-4A4C-B87E-372426066D97 (HP_MUD) in LE binary
         "HP": [b"Feature Byte", b"Build Number", b"Hewlett-Packard", b"HP ", b"BID", b"EliteBook", b"ProBook", b"ZBook",
                b"\xB1\x3E\xAB\x20\x8F\x3C\x4C\x4A\xB8\x7E",   # HP_MUD GUID prefix
@@ -44,6 +46,7 @@ class DMIExtractor:
         "Lenovo": [b"LENOVO", b"VPD", b"ThinkPad", b"LENV", b"IdeaPad"],
         "ASUS": [b"ASUSTeK", b"ASUS", b"ROG", b"TUF", b"ZenBook", b"Vivobook"],
         "Acer": [b"Acer", b"Aspire", b"TravelMate", b"Predator", b"Swift", b"Nitro", b"Packard Bell", b"Gateway", b"ConceptD", b"Extensa"],
+        "Surface": [b"Surface_Laptop_", b"Surface_Go_", b"Surface_Pro_", b"Surface_Book_"],
         "MSI": [b"MSI", b"Micro-Star", b"Stealth", b"Raider", b"Katana"]
     }
 
@@ -175,6 +178,9 @@ class DMIExtractor:
         Multi-signal brand detection with tiered scoring.
         Higher scores = stronger evidence. Ties broken by specificity.
         """
+        # A Surface-specific match outranks incidental XPS text and path hints.
+        if surface_identity.is_surface(content):
+            return surface_identity.BRAND
         brands_all = list(DMIExtractor.BRAND_SIGNATURES.keys())
         scores = {b: 0 for b in brands_all}
 
@@ -296,13 +302,15 @@ class DMIExtractor:
             "Acer":   [b"Aspire", b"TravelMate", b"Predator", b"Swift", b"Nitro",
                        b"Extensa", b"ConceptD", b"Packard Bell", b"Gateway", b"Enduro",
                        b"Spin"],
-            "Dell":   [b"OptiPlex", b"Latitude", b"Precision", b"Alienware", b"Vostro", b"Inspiron", b"XPS"],
+            "Dell":   [b"OptiPlex", b"Latitude", b"Precision", b"Alienware", b"Vostro", b"Inspiron"],
             "HP":     [b"EliteBook", b"ProBook", b"ZBook", b"OMEN by HP", b"Pavilion"],
             "Lenovo": [b"ThinkPad", b"IdeaPad", b"ThinkCentre", b"ThinkBook", b"Legion", b"Yoga"],
             "ASUS":   [b"ZenBook", b"Zenbook", b"Vivobook", b"VivoBook", b"TUF Gaming", b"ROG Strix",
                        b"Zephyrus", b"ROG ", b"ExpertBook", b"ProArt", b"StudioBook"],
             "MSI":    [b"Stealth ", b"Raider ", b"Katana "],
         }
+        if surface_identity.xps_model(content):
+            scores["Dell"] += 15
         for brand_key, sigs in model_sigs.items():
             for sig in sigs:
                 if sig in content:
@@ -1053,6 +1061,14 @@ class DMIExtractor:
             if log_cb: log_cb("[INFO] Analyzing Brand...")
             brand = DMIExtractor.detect_brand(content, file_path=bios_path)
             results["Brand"] = brand
+            if brand == surface_identity.BRAND:
+                identity = surface_identity.identify(content)
+                results["Details"] = identity.details(DMIExtractor.detect_platform(content, regions))
+                # These are read-only facts, not editable DMI locations. Avoid
+                # generic guesses, Dell tag parsing and inferred write offsets.
+                if log_cb:
+                    log_cb(f"[Surface] {identity.evidence}. Read-only identification.")
+                return results
             
             time.sleep(0.01) # UI Breathe
 

@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import date
 import hashlib
+import os
 import re
 from urllib.error import HTTPError
 import xml.etree.ElementTree as ET
@@ -12,7 +13,9 @@ BASE = 'https://download.lenovo.com/'
 MODELS = BASE + 'cdrt/td/catalogv2.xml'
 PATH = re.compile(r'(?:pccbbs|consumer)/(?:[a-z0-9_-]+/)+([a-z0-9_-]+)\.(xml|exe)', re.I)
 TYPE = re.compile(r'[0-9][0-9A-Z]{3}')
-FAMILY = re.compile(r'([A-Z0-9]{3}ET|[A-Z0-9]{2}CN|[A-Z0-9]{3}KT)\d{2}')
+FAMILY_CODE = re.compile(r'[A-Z0-9]{3}(?:ET|KT)|[A-Z0-9]{2}CN')
+FAMILY = re.compile(rf'({FAMILY_CODE.pattern})\d{{2}}')
+PACKAGE_ID = re.compile(r'[a-zA-Z0-9_-]{3,80}')
 
 
 class LenovoError(ValueError):
@@ -156,7 +159,7 @@ def _package(meta, url, identity):
     if _path(address, 'exe') != filename:
         raise LenovoError('Invalid Lenovo installer filename.')
     package_id = meta.get('id', '')
-    if not re.fullmatch('[a-zA-Z0-9_-]{3,80}', package_id):
+    if not PACKAGE_ID.fullmatch(package_id):
         raise LenovoError('Invalid Lenovo package identifier.')
     size = _clean(file.findtext('Size'))
     digest = _clean(file.findtext('CRC')).lower()
@@ -224,7 +227,18 @@ def _search(identity, cancelled):
     return ' / '.join(types), [name], list(matches.values())
 
 
+def package_filename(package):
+    """Validate the official installer name before using it in either workspace."""
+    if (not isinstance(package, LenovoPackage) or not isinstance(package.url, str)
+            or not isinstance(package.number, str) or not PACKAGE_ID.fullmatch(package.number)
+            or not isinstance(package.version, str) or not package.version.strip()):
+        raise LenovoError('Invalid Lenovo BIOS package metadata.')
+    filename = _path(package.url, 'exe')
+    if filename != package.filename or (hasattr(os.path, 'isreserved') and os.path.isreserved(filename)):
+        raise LenovoError('Invalid Lenovo installer filename.')
+    return filename
+
+
 def download(package, folder, cancelled=lambda: False, progress=lambda value: None):
-    if _path(package.url, 'exe') != package.filename:
-        raise LenovoError('Lenovo filename mismatch.')
-    return _download_verified(package, folder, cancelled, progress, 'Lenovo', package.filename)
+    filename = package_filename(package)
+    return _download_verified(package, folder, cancelled, progress, 'Lenovo', filename)
