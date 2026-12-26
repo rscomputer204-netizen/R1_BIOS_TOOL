@@ -216,6 +216,12 @@ def banner(text: str):
     print(f"  {text}")
     print(f"{'='*55}")
 
+# Fail before terminating processes or clearing an existing installer build.
+subprocess.run(
+    [_PYTHON_EXE, "-c", "from PIL import Image, ImageOps, _imaging, _webp"],
+    check=True,
+)
+
 # ─── PRE-CLEAN: Wipe entire dist/ and build/ folders ─────────────────────────
 # Ensures no old/stale files survive between builds.
 
@@ -263,6 +269,8 @@ main_cmd = _PYINSTALLER_CMD + [
 main_cmd += [
     "--collect-all", "PySide6",
     "--collect-all", "shiboken6",
+    # Include Pillow native modules and image plugins in new installations too.
+    "--collect-all", "PIL",
 ]
 
 # Bundle required data directories
@@ -353,7 +361,7 @@ def get_all_modules(root_dir='.'):
         
         for f in filenames:
             if f.endswith('.py') and f not in ('build.py', 'main.py'):
-                if f.startswith('test_') or f.startswith('debug_') or f.endswith('_backup.py'):
+                if f.startswith(('test_', 'debug_', 'push_to_github')) or f.endswith(('_backup.py', '_test.py')):
                     continue
                 if f in ('server_start.py', 'server_fastapi.py'):
                     continue

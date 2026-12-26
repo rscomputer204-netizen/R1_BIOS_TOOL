@@ -16,6 +16,8 @@ import ast
 import json
 import time
 import shutil
+import tempfile
+from pathlib import Path
 import threading
 import datetime
 import subprocess
@@ -23,6 +25,8 @@ import urllib.request
 import urllib.error
 import tkinter as tk
 from tkinter import ttk, messagebox
+
+from push_to_github_pillow import stage_pillow, verify_update
 
 # ─── PATHS & CONFIG ──────────────────────────────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -424,6 +428,118 @@ class SettingsDialog(tk.Toplevel):
             self.on_save_cb(self.cfg)
         messagebox.showinfo("SETTINGS SAVED", "GitHub deployment settings saved successfully!")
         self.destroy()
+
+
+def package_update(target_ver, destination, log=print):
+    """Build and test the update locally. No Git calls or local version writes here."""
+    destination = Path(destination).absolute()
+    dist_source = Path(BASE_DIR) / "dist" / "R1_BIOS_TOOL"
+    dist_updater = dist_source.parent / "updater.exe"
+    # Same volume as the destination: a failed check cannot replace the last good ZIP.
+    with tempfile.TemporaryDirectory(prefix=".r1-package-", dir=destination.parent) as temp:
+        payload_dir = Path(temp) / "bundle"
+        payload_content = payload_dir / "payload"
+        payload_internal = payload_content / "_internal"
+        payload_internal.mkdir(parents=True)
+        pillow = stage_pillow(payload_content, dist_source)
+        log(f"Bundling Pillow {pillow['version']} for {pillow['abi']}-{pillow['platform']} "
+            f"({len(pillow['hashes'])} checked files).")
+
+        # Copy freshly compiled EXEs if dist/R1_BIOS_TOOL exists
+        if os.path.exists(dist_source):
+            for f in os.listdir(dist_source):
+                if f.endswith(".exe"):
+                    abs_p = os.path.join(dist_source, f)
+                    dest_p = os.path.join(payload_content, f)
+                    shutil.copy2(abs_p, dest_p)
+
+        # Copy updater executables & scripts (always prefer freshly compiled dist_updater)
+        updater_exe_src = dist_updater if os.path.exists(dist_updater) else (os.path.join(dist_source, "updater.exe") if os.path.exists(os.path.join(dist_source, "updater.exe")) else None)
+        if updater_exe_src and os.path.exists(updater_exe_src):
+            shutil.copy2(updater_exe_src, os.path.join(payload_content, "updater.exe"))
+            shutil.copy2(updater_exe_src, os.path.join(payload_dir, "updater.exe"))
+            shutil.copy2(updater_exe_src, os.path.join(payload_internal, "updater.exe"))
+
+        updater_py_src = os.path.join(BASE_DIR, "updater.py")
+        if os.path.exists(updater_py_src):
+            shutil.copy2(updater_py_src, os.path.join(payload_content, "updater.py"))
+            shutil.copy2(updater_py_src, os.path.join(payload_dir, "updater.py"))
+            shutil.copy2(updater_py_src, os.path.join(payload_internal, "updater.py"))
+
+        # CRITICAL: Copy ALL core packages and directories into payload AND _internal
+        core_dirs = [
+            "unlock_engines",  # <-- Modular brand-specific unlock engines!
+            "R1_CSME_Analyzer",  # <-- Guaranteed inclusion of our native engine!
+            "R1_Universal_Extractor",  # <-- Native Universal Extractor engine!
+            "AutoPatch_Scripts",  # <-- AutoPatch scripts and manifest!
+            "translations",
+            "rg_engine",
+            "brands",
+            "config",
+            "assets",
+            "BIOSUtilities",
+            "utils",
+            "scripts",
+            "image"
+        ]
+        for cdir in core_dirs:
+            src_dir = os.path.join(BASE_DIR, cdir)
+            if os.path.exists(src_dir):
+                dest_dir = os.path.join(payload_content, cdir)
+                if os.path.exists(dest_dir):
+                    shutil.rmtree(dest_dir, ignore_errors=True)
+                shutil.copytree(src_dir, dest_dir, ignore=shutil.ignore_patterns(
+                    "__pycache__", "*.pyc", "*.tmp", "*_extracted*", "*.bin", "*.BIN",
+                    "github_token.json", "key_generator_config.json"
+                ))
+
+                # Also mirror core engine into _internal for frozen PyInstaller onedir compatibility
+                if cdir in ("unlock_engines", "R1_CSME_Analyzer", "R1_Universal_Extractor", "rg_engine", "brands", "BIOSUtilities", "translations", "assets"):
+                    dest_internal = os.path.join(payload_internal, cdir)
+                    if os.path.exists(dest_internal):
+                        shutil.rmtree(dest_internal, ignore_errors=True)
+                    shutil.copytree(src_dir, dest_internal, ignore=shutil.ignore_patterns(
+                        "__pycache__", "*.pyc", "*.tmp", "*_extracted*", "*.bin", "*.BIN",
+                        "github_token.json", "key_generator_config.json"
+                    ))
+
+        # Security: Ensure no sensitive tokens/secrets ever leak into the update payload
+        for secret_file in ["github_token.json", "key_generator_config.json"]:
+            for root_check in [payload_content, payload_internal]:
+                leak_p = os.path.join(root_check, "config", secret_file)
+                if os.path.exists(leak_p):
+                    try:
+                        os.remove(leak_p)
+                    except Exception:
+                        pass
+
+        # Copy core python files from root into payload and _internal
+        for f in os.listdir(BASE_DIR):
+            if f.endswith(".py") and not f.startswith("push_to_github") and not f.startswith("chat_") and not f.startswith("test_"):
+                src_f = os.path.join(BASE_DIR, f)
+                shutil.copy2(src_f, os.path.join(payload_content, f))
+                shutil.copy2(src_f, os.path.join(payload_internal, f))
+
+        for folder in (payload_dir, payload_content):
+            (folder / "version.txt").write_text(target_ver, encoding="utf-8")
+        manifest_files = sorted(
+            path.relative_to(payload_content).as_posix()
+            for path in payload_content.rglob("*") if path.is_file()
+        )
+        manifest = {
+            "version": target_ver,
+            "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "files": manifest_files,
+            "pillow": pillow,
+        }
+        (payload_dir / "manifest.json").write_text(json.dumps(manifest, indent=4), encoding="utf-8")
+        candidate = shutil.make_archive(str(Path(temp) / "update"), "zip", payload_dir)
+        log("Checking ZIP integrity, Pillow codecs and Boot Logo in a clean copy of the frozen client...")
+        report = verify_update(candidate, dist_source, pillow)
+        os.replace(candidate, destination)
+    log(f"Boot Logo OK: {', '.join(report['galleries'])}. Formats: {', '.join(report['formats'])}.")
+    log(f"Verified {destination.name}: {len(manifest_files)} packaged files.")
+    return report
 
 
 # ─── MAIN DEPLOYMENT GUI APPLICATION ─────────────────────────────────────────
@@ -908,27 +1024,7 @@ class GitPushGUI:
 
         def push_worker():
             try:
-                # 1. Update version.txt locally
-                with open(os.path.join(BASE_DIR, "version.txt"), "w", encoding="utf-8") as f:
-                    f.write(target_ver)
-                py_ver_path = os.path.join(BASE_DIR, "python_version", "version.txt")
-                if os.path.exists(os.path.dirname(py_ver_path)):
-                    with open(py_ver_path, "w", encoding="utf-8") as f:
-                        f.write(target_ver)
-                self.log(f"Updated local version to {target_ver}.", "ok")
-
-                # 2. Package complete update.zip bundle
-                self.log("Creating update.zip bundle with all engines and scripts...")
-                payload_dir = os.path.join(BASE_DIR, "temp_update_payload")
-                if os.path.exists(payload_dir):
-                    shutil.rmtree(payload_dir, ignore_errors=True)
-                os.makedirs(payload_dir, exist_ok=True)
-
-                payload_content = os.path.join(payload_dir, "payload")
-                os.makedirs(payload_content, exist_ok=True)
-                payload_internal = os.path.join(payload_content, "_internal")
-                os.makedirs(payload_internal, exist_ok=True)
-
+                # 1. Compile the updater, then test the entire ZIP before publishing anything.
                 # Ensure fresh native updater.exe is compiled if source present
                 csc_path = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
                 updater_cs = os.path.join(BASE_DIR, "updater.cs")
@@ -952,111 +1048,17 @@ class GitPushGUI:
                     except Exception:
                         pass
 
-                # Copy freshly compiled EXEs if dist/R1_BIOS_TOOL exists
-                if os.path.exists(dist_source):
-                    for f in os.listdir(dist_source):
-                        if f.endswith(".exe"):
-                            abs_p = os.path.join(dist_source, f)
-                            dest_p = os.path.join(payload_content, f)
-                            shutil.copy2(abs_p, dest_p)
+                self.log("Creating and checking the client update with Pillow...")
+                package_update(target_ver, os.path.join(BASE_DIR, "update.zip"), self.log)
 
-                # Copy updater executables & scripts (always prefer freshly compiled dist_updater)
-                updater_exe_src = dist_updater if os.path.exists(dist_updater) else (os.path.join(dist_source, "updater.exe") if os.path.exists(os.path.join(dist_source, "updater.exe")) else None)
-                if updater_exe_src and os.path.exists(updater_exe_src):
-                    shutil.copy2(updater_exe_src, os.path.join(payload_content, "updater.exe"))
-                    shutil.copy2(updater_exe_src, os.path.join(payload_dir, "updater.exe"))
-                    shutil.copy2(updater_exe_src, os.path.join(payload_internal, "updater.exe"))
-
-                updater_py_src = os.path.join(BASE_DIR, "updater.py")
-                if os.path.exists(updater_py_src):
-                    shutil.copy2(updater_py_src, os.path.join(payload_content, "updater.py"))
-                    shutil.copy2(updater_py_src, os.path.join(payload_dir, "updater.py"))
-                    shutil.copy2(updater_py_src, os.path.join(payload_internal, "updater.py"))
-
-                # CRITICAL: Copy ALL core packages and directories into payload AND _internal
-                core_dirs = [
-                    "unlock_engines",  # <-- Modular brand-specific unlock engines!
-                    "R1_CSME_Analyzer",  # <-- Guaranteed inclusion of our native engine!
-                    "R1_Universal_Extractor",  # <-- Native Universal Extractor engine!
-                    "AutoPatch_Scripts",  # <-- AutoPatch scripts and manifest!
-                    "translations",
-                    "rg_engine",
-                    "brands",
-                    "config",
-                    "assets",
-                    "BIOSUtilities",
-                    "utils",
-                    "scripts",
-                    "image"
-                ]
-                for cdir in core_dirs:
-                    src_dir = os.path.join(BASE_DIR, cdir)
-                    if os.path.exists(src_dir):
-                        dest_dir = os.path.join(payload_content, cdir)
-                        if os.path.exists(dest_dir):
-                            shutil.rmtree(dest_dir, ignore_errors=True)
-                        shutil.copytree(src_dir, dest_dir, ignore=shutil.ignore_patterns(
-                            "__pycache__", "*.pyc", "*.tmp", "*_extracted*", "*.bin", "*.BIN",
-                            "github_token.json", "key_generator_config.json"
-                        ))
-
-                        # Also mirror core engine into _internal for frozen PyInstaller onedir compatibility
-                        if cdir in ("unlock_engines", "R1_CSME_Analyzer", "R1_Universal_Extractor", "rg_engine", "brands", "BIOSUtilities", "translations", "assets"):
-                            dest_internal = os.path.join(payload_internal, cdir)
-                            if os.path.exists(dest_internal):
-                                shutil.rmtree(dest_internal, ignore_errors=True)
-                            shutil.copytree(src_dir, dest_internal, ignore=shutil.ignore_patterns(
-                                "__pycache__", "*.pyc", "*.tmp", "*_extracted*", "*.bin", "*.BIN",
-                                "github_token.json", "key_generator_config.json"
-                            ))
-
-                # Security: Ensure no sensitive tokens/secrets ever leak into the update payload
-                for secret_file in ["github_token.json", "key_generator_config.json"]:
-                    for root_check in [payload_content, payload_internal]:
-                        leak_p = os.path.join(root_check, "config", secret_file)
-                        if os.path.exists(leak_p):
-                            try:
-                                os.remove(leak_p)
-                            except Exception:
-                                pass
-
-                # Copy core python files from root into payload and _internal
-                for f in os.listdir(BASE_DIR):
-                    if f.endswith(".py") and not f.startswith("push_to_github") and not f.startswith("chat_") and not f.startswith("test_"):
-                        src_f = os.path.join(BASE_DIR, f)
-                        shutil.copy2(src_f, os.path.join(payload_content, f))
-                        shutil.copy2(src_f, os.path.join(payload_internal, f))
-
-                if os.path.exists(os.path.join(BASE_DIR, "version.txt")):
-                    shutil.copy2(os.path.join(BASE_DIR, "version.txt"), os.path.join(payload_content, "version.txt"))
-                    shutil.copy2(os.path.join(BASE_DIR, "version.txt"), os.path.join(payload_dir, "version.txt"))
-
-                # Collect all individual files inside payload for manifest
-                manifest_files = []
-                for root, dirs, files in os.walk(payload_content):
-                    dirs[:] = [d for d in dirs if d != "__pycache__"]
-                    for f in files:
-                        abs_p = os.path.join(root, f)
-                        rel_p = os.path.relpath(abs_p, payload_content).replace("\\", "/")
-                        manifest_files.append(rel_p)
-
-                manifest = {
-                    "version": target_ver,
-                    "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "files": sorted(manifest_files)
-                }
-                with open(os.path.join(payload_dir, "manifest.json"), "w", encoding="utf-8") as f:
-                    json.dump(manifest, f, indent=4)
-
-                zip_out = os.path.join(BASE_DIR, "update")
-                if os.path.exists(os.path.join(BASE_DIR, "update.zip")):
-                    try:
-                        os.remove(os.path.join(BASE_DIR, "update.zip"))
-                    except Exception:
-                        pass
-                shutil.make_archive(zip_out, "zip", payload_dir)
-                shutil.rmtree(payload_dir, ignore_errors=True)
-                self.log(f"update.zip generated successfully ({len(manifest_files)} packaged files).", "ok")
+                # 2. Record the locally verified release version
+                with open(os.path.join(BASE_DIR, "version.txt"), "w", encoding="utf-8") as f:
+                    f.write(target_ver)
+                py_ver_path = os.path.join(BASE_DIR, "python_version", "version.txt")
+                if os.path.exists(os.path.dirname(py_ver_path)):
+                    with open(py_ver_path, "w", encoding="utf-8") as f:
+                        f.write(target_ver)
+                self.log(f"Updated local version to {target_ver}.", "ok")
 
                 # 3. Update version.json
                 repo_owner = self.cfg.get("repo_owner", "rscomputer204-netizen")
@@ -1116,7 +1118,7 @@ class GitPushGUI:
 
                 self.root.after(0, lambda: self.render_push_success(target_ver, changelog))
             except Exception as e:
-                self.root.after(0, lambda: self.render_push_error(str(e)))
+                self.root.after(0, self.render_push_error, str(e))
 
         threading.Thread(target=push_worker, daemon=True).start()
 
