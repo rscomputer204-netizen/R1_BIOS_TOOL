@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.108",
+    "version": "R1.1.0.109",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "HP BIOS Download: show only identical, verified SoftPaqs shared by every matching System ID.\nHP ProBook 450 G8 T70: check ROM family, signed package and 14 firmware volumes; block incompatible files and EC backups.\nHP RG Fix: save a separate main BIOS test copy with the original device data, NVRAM and ME. No EC update, ME clean or flashing. Hardware boot not verified.",
-    "date": "2026-12-26 14:58:42"
+    "changelog": "Utilities: FITC Picker opens the installed Intel FIT, FITC and MFIT library without loading a BIOS.\nSearch by version or family, check the selected executable, then use Run or double-click to open it. Same-branch alternatives are labeled separately.\nChoose a trusted tool library, re-scan it or open the selected tool folder. Intel tools are not downloaded or bundled in this update.",
+    "date": "2026-12-26 17:26:37"
 }

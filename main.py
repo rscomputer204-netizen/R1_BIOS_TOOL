@@ -6869,6 +6869,12 @@ class BiosServiceTool(QMainWindow):
         self.btn_universal_extract.clicked.connect(self.universal_extract_handler)
         self.btn_universal_extract.setStyleSheet(cyber_btn_style)
 
+        self.btn_fitc_picker = QPushButton("FITC PICKER")
+        self.btn_fitc_picker.setObjectName("FitcPickerButton")
+        self.btn_fitc_picker.setToolTip("Find and manually launch an installed Intel FIT, FITC or MFIT version")
+        self.btn_fitc_picker.setStyleSheet(cyber_btn_style)
+        self.btn_fitc_picker.clicked.connect(self.open_fitc_picker)
+
         self.btn_merge = QPushButton("MERGE")
         self.btn_merge.setEnabled(True)
         self.btn_merge.clicked.connect(self.merge_handler)
@@ -6910,6 +6916,7 @@ class BiosServiceTool(QMainWindow):
         sidebar_layout.addWidget(self.label_tools)
         sidebar_layout.addWidget(self.btn_auto_patch)
         sidebar_layout.addWidget(self.btn_universal_extract)
+        sidebar_layout.addWidget(self.btn_fitc_picker)
         sidebar_layout.addWidget(self.btn_merge)
         sidebar_layout.addWidget(self.btn_ec_finder)
         sidebar_layout.addWidget(self.btn_settings)
@@ -7890,6 +7897,8 @@ class BiosServiceTool(QMainWindow):
 
     def closeEvent(self, event):
         """Save session before close and clean up child windows and temporary artifacts."""
+        if getattr(self, "_fitc_picker_win", None) is not None:
+            self._fitc_picker_win.close()
         self._save_session()
         self.cleanup_temp_files()
         # Close hex viewer if it's open as a floating window
@@ -8450,6 +8459,27 @@ class BiosServiceTool(QMainWindow):
             self.log_to_terminal("[ACTION] Opening 2 EC Finder (Smart Carver)...")
             dlg = SmartECFinderDialog(self)
             dlg.exec()
+
+    def open_fitc_picker(self):
+        """Open the manual launcher without loading or passing a firmware image."""
+        try:
+            from fit_tool_finder import FITFinderApp
+
+            picker = getattr(self, "_fitc_picker_win", None)
+            if picker is None:
+                picker = FITFinderApp(parent=self)
+                self._fitc_picker_win = picker
+            elif not picker.isVisible():
+                picker.refresh_tools()
+            if picker.isMinimized():
+                picker.showNormal()
+            else:
+                picker.show()
+            picker.raise_()
+            picker.activateWindow()
+            picker.search_input.setFocus()
+        except Exception as exc:
+            QMessageBox.warning(self, "FITC Picker", f"Could not open the FITC Picker:\n{exc}")
 
     def universal_extract_handler(self):
         """Opens R1 Native Universal BIOS Extractor window."""

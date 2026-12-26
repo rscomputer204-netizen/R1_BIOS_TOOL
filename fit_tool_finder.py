@@ -1,21 +1,30 @@
-import sys
-import os
-import re
+"""Manual picker for installed Intel flash image tools; no firmware is passed to them."""
+
 import json
+import os
+from pathlib import Path
+import re
 import subprocess
-from PySide6.QtCore import Qt, QSize
-from PySide6.QtGui import QFont, QColor, QIcon, QCursor
+import sys
+
+from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtGui import QColor, QCursor
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLineEdit, QPushButton, QLabel, QTableWidget, QTableWidgetItem,
-    QHeaderView, QFrame, QScrollArea, QMessageBox, QAbstractItemView
+    QAbstractItemView, QApplication, QFileDialog, QFrame, QHeaderView,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-# Base directory for all FIT tools (points to project's official external FLASH System Tools)
-CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-TOOLS_DIR = os.path.join(CURRENT_DIR, "external", "FLASH System Tools")
-if not os.path.exists(TOOLS_DIR):
-    TOOLS_DIR = os.path.join(CURRENT_DIR, "ALL_FIT_TOOLS_UNZIPPED")
+from path_utils import get_app_root
+
+
+def tool_roots():
+    """Prefer the updatable library next to R1, not the working directory."""
+    root = Path(get_app_root())
+    bundled = Path(getattr(sys, "_MEIPASS", root / "_internal"))
+    library = Path("external") / "FLASH System Tools"
+    return tuple(dict.fromkeys((root / library, bundled / library, root / "ALL_FIT_TOOLS_UNZIPPED")))
+
 
 # Hardware / CPU Generation metadata mapping by Major/Minor version
 GENERATION_MAP = {
@@ -46,121 +55,127 @@ TXE_GENERATION_MAP = {
     1: "Intel Bay Trail (CSTXE v1)",
 }
 
-def scan_and_index_tools(base_dir):
-    """Scans the tools directory using fit_info.json / fit_registry.json metadata."""
-    if not os.path.exists(base_dir):
-        return []
-    
-    # 1. Try registry file first
-    reg_candidates = [
-        os.path.join(base_dir, "fit_registry.json"),
-        os.path.join(CURRENT_DIR, "fit_registry.json")
-    ]
-    for reg_path in reg_candidates:
-        if os.path.exists(reg_path):
-            try:
-                with open(reg_path, "r", encoding="utf-8") as f:
-                    reg_data = json.load(f)
-                    tools_list = []
-                    for item in reg_data:
-                        folder_name = item.get("folder", "")
-                        folder_path = os.path.join(base_dir, folder_name)
-                        exe_name = item.get("executable", "fit.exe")
-                        exe_path = os.path.join(folder_path, exe_name)
-                        if not os.path.exists(exe_path):
-                            for cand in ["mfit.exe", "fit.exe", "fitc.exe", "ftoolc.exe"]:
-                                cp = os.path.join(folder_path, cand)
-                                if os.path.exists(cp):
-                                    exe_name = cand
-                                    exe_path = cp
-                                    break
-                        ver_str = item.get("version", "")
-                        ver_parts = [item.get("major", 0), item.get("minor", 0), item.get("patch", 0), item.get("build", 0)]
-                        tools_list.append({
-                            "folder": folder_name,
-                            "path": folder_path,
-                            "exe": exe_name,
-                            "exe_path": exe_path,
-                            "ver": ver_str,
-                            "ver_parts": [p for p in ver_parts if p > 0] or [0],
-                            "type": item.get("type", "FIT"),
-                            "generation": item.get("generation", "Intel Platform"),
-                            "is_txe": item.get("is_txe", False)
-                        })
-                    if tools_list:
-                        return tools_list
-            except Exception:
-                pass
 
-    # 2. Dynamic scan from fit_info.json in each directory
-    entries = sorted(os.listdir(base_dir))
-    tools_list = []
-    
-    for f in entries:
-        p = os.path.join(base_dir, f)
-        if not os.path.isdir(p):
+_TOOL_NAMES = ("mfit.exe", "fit.exe", "fitc.exe", "ftoolc.exe")
+_MFIT_BUILD = re.compile(r"mfit-\d+(?:\.\d+){1,3}\.exe", re.I)
+_VERSION = r"\d{1,6}(?:\.\d{1,6}){0,3}"
+_QUERY = re.compile(rf"(cstxe|txe|csme|me|mfit|fitc|fit|ftoolc)?\s*v?({_VERSION})?\.?", re.I)
+
+
+def _load_metadata(path):
+    try:
+        if path.is_file() and not path.is_symlink():
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _valid_executable(root, path):
+    """Only allow known executable names one package below this library."""
+    if path.name.lower() not in _TOOL_NAMES and not _MFIT_BUILD.fullmatch(path.name):
+        return False
+    try:
+        return path.parent.parent == root and path.is_file() and path.resolve(strict=True) == path
+    except (OSError, RuntimeError):
+        return False
+
+
+def _package_executable(root, folder, preferred):
+    # Metadata is a hint, never a path to run. Discover new packages on every scan.
+    try:
+        if not folder.is_dir() or folder.resolve(strict=True) != folder:
+            return None
+        files = {p.name.lower(): p for p in folder.iterdir() if _valid_executable(root, p)}
+    except (OSError, RuntimeError):
+        return None
+    for name in (str(preferred).lower(), *_TOOL_NAMES):
+        if name in files:
+            return files[name]
+    return files[min(files)] if files else None
+
+
+def _tool_record(folder, executable, meta):
+    version = str(meta.get("version", "")).strip().lstrip("vV")
+    if not re.fullmatch(_VERSION, version):
+        match = re.search(rf"v({_VERSION})\b", folder.name, re.I)
+        if not match:
+            match = re.fullmatch(rf"mfit-({_VERSION})", executable.stem, re.I)
+        version = match.group(1) if match else ""
+    # 15.0 and 15.40 are different branches. Never strip zero components.
+    parts = [int(part) for part in version.split(".")] if version else []
+    txe = meta.get("is_txe") is True or "TXE" in folder.name.upper()
+    generations = TXE_GENERATION_MAP if txe else GENERATION_MAP
+    generation = generations.get(parts[0] if parts else None, "Intel platform")
+    kind = "CSTXE" if txe else executable.stem.split("-")[0].upper()
+    if not txe and "FITC" in folder.name.upper():
+        kind = "FITC"
+    return {
+        "folder": folder.name,
+        "path": str(folder),
+        "exe": executable.name,
+        "exe_path": str(executable),
+        "ver": version,
+        "ver_parts": parts,
+        "type": str(meta.get("type") or kind),
+        "generation": str(meta.get("generation") or generation),
+        "is_txe": txe,
+    }
+
+
+def scan_and_index_tools(base_dir):
+    """Read R1's registry or the original unzipped library, without running anything."""
+    try:
+        root = Path(base_dir).resolve(strict=True)
+        folders = sorted(root.iterdir(), key=lambda path: path.name.casefold())
+    except (OSError, RuntimeError):
+        return []
+    entries = _load_metadata(root / "fit_registry.json")
+    registry = {}
+    if isinstance(entries, list):
+        registry = {
+            entry["folder"]: entry for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("folder"), str)
+        }
+    tools = []
+    for folder in folders:
+        if not folder.is_dir() or folder.is_symlink():
             continue
-            
-        info_path = os.path.join(p, "fit_info.json")
-        if os.path.exists(info_path):
-            try:
-                with open(info_path, "r", encoding="utf-8") as inf_f:
-                    meta = json.load(inf_f)
-                    exe_name = meta.get("executable", "fit.exe")
-                    exe_path = os.path.join(p, exe_name)
-                    ver_str = meta.get("version", "")
-                    ver_parts = [meta.get("major", 0), meta.get("minor", 0), meta.get("patch", 0), meta.get("build", 0)]
-                    tools_list.append({
-                        "folder": f,
-                        "path": p,
-                        "exe": exe_name,
-                        "exe_path": exe_path,
-                        "ver": ver_str,
-                        "ver_parts": [x for x in ver_parts if x > 0] or [0],
-                        "type": meta.get("type", "FIT"),
-                        "generation": meta.get("generation", "Intel Platform"),
-                        "is_txe": meta.get("is_txe", False)
-                    })
-                    continue
-            except:
-                pass
-                
-        # Fallback if no fit_info.json
-        exes = [e for e in os.listdir(p) if e.lower().endswith('.exe')]
-        main_exe = exes[0] if exes else None
-        m_ver = re.search(r'v(\d+(?:\.\d+)*)', f, re.IGNORECASE)
-        ver_str = m_ver.group(1) if m_ver else ""
-        ver_parts = [int(x) for x in ver_str.split('.') if x.isdigit()]
-        tools_list.append({
-            "folder": f,
-            "path": p,
-            "exe": main_exe,
-            "exe_path": os.path.join(p, main_exe) if main_exe else "",
-            "ver": ver_str,
-            "ver_parts": ver_parts,
-            "type": "MFIT" if "MFIT" in f.upper() else ("CSTXE" if "CSTXE" in f.upper() else "FIT"),
-            "generation": "Intel Core Platform",
-            "is_txe": "CSTXE" in f.upper()
-        })
-        
-    return tools_list
+        meta = registry.get(folder.name) or _load_metadata(folder / "fit_info.json")
+        if not isinstance(meta, dict):
+            meta = {}
+        executable = _package_executable(root, folder, meta.get("executable"))
+        if executable is not None:
+            tools.append(_tool_record(folder, executable, meta))
+    return tools
+
+
+def _child_environment():
+    # FIT includes its own Qt. Do not pass R1's PySide plugins or Python DLL paths.
+    excluded = ("QT_", "QML", "PYSIDE", "PYTHON", "_PYI_", "_MEIPASS")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(excluded)}
+    if os.name == "nt":
+        windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        env["PATH"] = os.pathsep.join((str(windows / "System32"), str(windows)))
+    return env
 
 
 class FITFinderApp(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Intel Flash Image Tool (FIT & MFIT) Version Matcher & Launcher")
-        self.resize(1120, 780)
-        self.setMinimumSize(950, 620)
-        
-        # Load indexed tools
-        self.all_tools = scan_and_index_tools(TOOLS_DIR)
-        self.current_filtered_tools = list(self.all_tools)
-        self.selected_tool = self.all_tools[0] if self.all_tools else None
-        
+    def __init__(self, parent=None, tools_dir=None):
+        super().__init__(parent, Qt.WindowType.Window)
+        self._custom_dir = Path(tools_dir) if tools_dir else None
+        self.all_tools = []
+        self.current_filtered_tools = []
+        self.selected_tool = None
+        self._matches = []
+        self.setWindowTitle("FITC Picker  |  Intel Flash Image Tool (FIT, FITC & MFIT)")
+        self.setMinimumSize(900, 570)
+        area = self.screen().availableGeometry()
+        self.resize(min(1120, area.width() - 24), min(780, area.height() - 48))
         self.setup_ui()
         self.apply_dark_theme()
-        self.on_search_changed("")
+        self.refresh_tools()
+        self.search_input.setFocus()
 
     def setup_ui(self):
         central_widget = QWidget()
@@ -176,7 +191,7 @@ class FITFinderApp(QMainWindow):
         title_label = QLabel("INTEL FLASH IMAGE TOOL FINDER")
         title_label.setObjectName("headerTitle")
         
-        sub_title = QLabel("Real-time Version Matcher & Direct Launcher for 116 Intel FIT, FITC & MFIT Tools")
+        sub_title = QLabel("Search installed Intel FIT, FITC & MFIT versions and launch a tool manually.")
         sub_title.setObjectName("headerSub")
         
         header_title_layout.addWidget(title_label)
@@ -210,7 +225,7 @@ class FITFinderApp(QMainWindow):
         
         self.btn_clear = QPushButton("CLEAR")
         self.btn_clear.setObjectName("btnClear")
-        self.btn_clear.clicked.connect(lambda: self.search_input.clear())
+        self.btn_clear.clicked.connect(lambda: self.set_preset_search(""))
         
         search_row.addWidget(search_icon_label)
         search_row.addWidget(self.search_input, 1)
@@ -219,13 +234,14 @@ class FITFinderApp(QMainWindow):
         
         # Filter Chips
         chips_row = QHBoxLayout()
+        chips_row.setSpacing(6)
         chips_label = QLabel("Quick Presets:")
         chips_label.setStyleSheet("color: #7b8ea5; font-size: 11px; font-weight: bold;")
         chips_row.addWidget(chips_label)
         
         presets = [
-            ("ALL (116)", ""),
-            ("CSME 16/18", "16"),
+            ("ALL", ""),
+            ("CSME 16/18", "16/18"),
             ("CSME 15", "15"),
             ("CSME 14", "14"),
             ("CSME 13", "13"),
@@ -238,10 +254,13 @@ class FITFinderApp(QMainWindow):
             ("MFIT", "MFIT"),
         ]
         
+        self.presets = {}
         for name, query in presets:
             btn = QPushButton(name)
             btn.setObjectName("chipBtn")
             btn.clicked.connect(lambda checked=False, q=query: self.set_preset_search(q))
+            self.presets[query] = btn
+            btn.setCheckable(True)
             chips_row.addWidget(btn)
             
         chips_row.addStretch()
@@ -249,7 +268,7 @@ class FITFinderApp(QMainWindow):
         
         main_layout.addWidget(search_frame)
         
-        # --- RECOMMENDED / BEST MATCH HERO CARD ---
+        # --- SELECTED PACKAGE ---
         self.hero_card = QFrame()
         self.hero_card.setObjectName("heroCard")
         hero_layout = QVBoxLayout(self.hero_card)
@@ -279,6 +298,9 @@ class FITFinderApp(QMainWindow):
         
         self.hero_path = QLabel("")
         self.hero_path.setObjectName("heroPath")
+        for label in (self.hero_tool_name, self.hero_details, self.hero_path):
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            label.setTextFormat(Qt.PlainText)
         
         hero_info_layout.addWidget(self.hero_tool_name)
         hero_info_layout.addWidget(self.hero_details)
@@ -308,12 +330,12 @@ class FITFinderApp(QMainWindow):
         
         # --- TOOLS LIST / TABLE ---
         table_header_layout = QHBoxLayout()
-        self.table_title = QLabel("AVAILABLE FIT / MFIT PACKAGES (116)")
+        self.table_title = QLabel("AVAILABLE FIT / MFIT PACKAGES")
         self.table_title.setObjectName("sectionTitle")
         table_header_layout.addWidget(self.table_title)
         table_header_layout.addStretch()
         
-        self.lbl_table_hint = QLabel("Double-click any row to instantly launch the tool")
+        self.lbl_table_hint = QLabel("Double-click a row to launch the selected tool")
         self.lbl_table_hint.setStyleSheet("color: #00d2ff; font-size: 11px;")
         table_header_layout.addWidget(self.lbl_table_hint)
         main_layout.addLayout(table_header_layout)
@@ -327,24 +349,37 @@ class FITFinderApp(QMainWindow):
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(31)
         self.table.setShowGrid(False)
         self.table.itemSelectionChanged.connect(self.on_table_selection_changed)
-        self.table.itemDoubleClicked.connect(lambda item: self.launch_current_tool())
+        self.table.itemDoubleClicked.connect(self.launch_row)
         
         main_layout.addWidget(self.table, 1)
         
         # --- BOTTOM STATUS BAR ---
         status_layout = QHBoxLayout()
-        self.status_bar_label = QLabel(f"Directory: {TOOLS_DIR}")
+        self.status_bar_label = QLabel()
         self.status_bar_label.setObjectName("statusLabel")
-        status_layout.addWidget(self.status_bar_label)
-        status_layout.addStretch()
+        self.status_bar_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status_bar_label.setTextFormat(Qt.PlainText)
+        status_layout.addWidget(self.status_bar_label, 1)
+
+        self.btn_default = QPushButton("USE R1 LIBRARY")
+        self.btn_default.setObjectName("btnRefresh")
+        self.btn_default.clicked.connect(self.use_default_library)
+        status_layout.addWidget(self.btn_default)
+
+        btn_browse = QPushButton("CHOOSE DIRECTORY...")
+        btn_browse.setObjectName("btnRefresh")
+        btn_browse.setToolTip("Choose a trusted local library containing one folder per tool")
+        btn_browse.clicked.connect(self.choose_directory)
+        status_layout.addWidget(btn_browse)
         
         btn_refresh = QPushButton("RE-SCAN DIRECTORY")
         btn_refresh.setObjectName("btnRefresh")
@@ -355,90 +390,77 @@ class FITFinderApp(QMainWindow):
 
     def set_preset_search(self, text):
         self.search_input.setText(text)
+        self._sync_presets()
         self.search_input.setFocus()
 
+    def _sync_presets(self):
+        value = self.search_input.text().strip().upper()
+        for query, button in self.presets.items():
+            button.setChecked(query == value)
+
     def on_search_changed(self, query):
-        query = query.strip()
-        scored_results = self.match_tools(query)
-        self.current_filtered_tools = [item[1] for item in scored_results]
-        
-        self.populate_table(scored_results)
-        
-        if scored_results:
-            best_match = scored_results[0]
-            self.selected_tool = best_match[1]
-            self.update_hero_card(best_match, is_search=bool(query))
-        else:
-            self.selected_tool = None
-            self.update_hero_card(None, is_search=bool(query))
+        self._sync_presets()
+        self._matches = self.match_tools(query.strip())
+        self.current_filtered_tools = [item[1] for item in self._matches]
+        with QSignalBlocker(self.table):
+            self.table.clearSelection()
+            self.populate_table(self._matches)
+            self.table.scrollToTop()
+        self.on_table_selection_changed()
 
     def match_tools(self, query):
+        """Match version components, not the package index or a generation label."""
         if not query:
-            return [(0, t, "Available") for t in self.all_tools]
-            
-        q_lower = query.lower()
-        q_tokens = [tok for tok in re.split(r'[\s,_\-]+', q_lower) if tok]
-        
-        # Check if query contains version digits
-        q_ver_match = re.search(r'(\d+(?:\.\d+)*)', query)
-        q_parts = [int(x) for x in q_ver_match.group(1).split('.')] if q_ver_match else []
-        
-        is_txe_query = any(tok in ["txe", "cstxe"] for tok in q_tokens)
-        
-        scored = []
-        for t in self.all_tools:
-            score = 0
-            reasons = []
-            folder_lower = t["folder"].lower()
-            type_lower = t["type"].lower()
-            
-            # TXE preference matching
-            if is_txe_query:
-                if t["is_txe"]:
-                    score += 80
-                    reasons.append("TXE tool family")
+            return [(0, tool, "SELECTED FLASH IMAGE TOOL") for tool in self.all_tools]
+        query = query.casefold().strip()
+        if query == "16/18":
+            return [
+                (1, tool, "CSME 16 / 18") for tool in self.all_tools
+                if tool["ver_parts"][:1] in ([16], [18]) and not tool["is_txe"]
+            ]
+        match = _QUERY.fullmatch(query)
+        if not match or not any(match.groups()):
+            terms = query.split()
+            results = []
+            for tool in self.all_tools:
+                fields = (tool["folder"], tool["exe"], tool["type"], tool["generation"])
+                haystack = " ".join(fields).casefold()
+                if all(term in haystack for term in terms):
+                    results.append((1, tool, "TEXT MATCH"))
+            return results
+
+        family, version = match.groups()
+        parts = [int(n) for n in version.split(".")] if version else []
+        results = []
+        branch = []
+        for tool in self.all_tools:
+            actual = tool["ver_parts"]
+            exe = tool["exe"].lower()
+            if family in ("txe", "cstxe"):
+                if not tool["is_txe"]:
+                    continue
+            elif family == "mfit":
+                if not exe.startswith("mfit"):
+                    continue
+            elif family in ("fit", "fitc", "ftoolc"):
+                if exe != family + ".exe" and tool["type"].casefold() != family:
+                    continue
+            elif tool["is_txe"]:
+                continue
+            elif family == "csme" and (not actual or actual[0] < 11):
+                continue
+
+            if not parts:
+                results.append((1, tool, "TOOL FAMILY"))
+            elif actual[:len(parts)] == parts:
+                if len(parts) == 4:
+                    results.append((3, tool, "EXACT VERSION"))
                 else:
-                    score -= 50
-            elif t["is_txe"]:
-                # If query wasn't asking for TXE, slight penalty
-                score -= 10
-                
-            # Token matching
-            for tok in q_tokens:
-                if tok in folder_lower:
-                    score += 35
-                    reasons.append(f"Contains '{tok}'")
-                elif tok in type_lower:
-                    score += 25
-                    reasons.append(f"Type matches '{tok}'")
-                    
-            t_parts = t["ver_parts"]
-            if q_parts and t_parts:
-                # Major version comparison
-                if q_parts[0] == t_parts[0]:
-                    score += 70
-                    reasons.append(f"Major v{q_parts[0]} match")
-                    
-                    # Minor version comparison
-                    if len(q_parts) > 1 and len(t_parts) > 1:
-                        if q_parts[1] == t_parts[1]:
-                            score += 45
-                            reasons.append(f"Minor v{q_parts[0]}.{q_parts[1]} match")
-                            
-                            # Patch comparison (3rd part)
-                            if len(q_parts) > 2 and len(t_parts) > 2:
-                                if q_parts[2] == t_parts[2]:
-                                    score += 250  # Top priority for exact 3-part match (Major.Minor.Patch)
-                                    reasons.append("Exact 3-part match (Major.Minor.Patch)")
-                        else:
-                            diff = abs(q_parts[1] - t_parts[1])
-                            score -= min(15, diff * 2)
-                            
-            if score > 0:
-                scored.append((score, t, ", ".join(reasons)))
-                
-        scored.sort(key=lambda x: (x[0], x[1]["ver_parts"]), reverse=True)
-        return scored
+                    results.append((2, tool, "VERSION PREFIX"))
+            elif len(parts) >= 3 and parts[:2] == actual[:2]:
+                branch.append((1, tool, "SAME BRANCH ONLY"))
+        # Only show alternatives within the same major.minor when no version matches.
+        return sorted(results or branch, key=lambda row: row[1]["ver_parts"], reverse=True)
 
     def populate_table(self, scored_results):
         self.table.setRowCount(len(scored_results))
@@ -451,6 +473,7 @@ class FITFinderApp(QMainWindow):
             
             # Column 1: Folder / Package Name
             name_item = QTableWidgetItem(tool["folder"])
+            name_item.setToolTip(tool["exe_path"])
             
             # Column 2: Tool Type
             type_item = QTableWidgetItem(tool["type"])
@@ -463,15 +486,13 @@ class FITFinderApp(QMainWindow):
             
             # Column 4: Hardware Generation
             gen_item = QTableWidgetItem(tool["generation"])
+            gen_item.setToolTip(tool["generation"])
             
             # Column 5: Executable
-            exe_item = QTableWidgetItem(tool["exe"] if tool["exe"] else "MISSING")
+            exe_item = QTableWidgetItem(tool["exe"])
             exe_item.setTextAlignment(Qt.AlignCenter)
-            if not tool["exe"]:
-                exe_item.setForeground(QColor("#ff4757"))
-            else:
-                exe_item.setForeground(QColor("#00d2ff"))
-                
+            exe_item.setForeground(QColor("#00d2ff"))
+
             self.table.setItem(row, 0, idx_item)
             self.table.setItem(row, 1, name_item)
             self.table.setItem(row, 2, type_item)
@@ -483,93 +504,116 @@ class FITFinderApp(QMainWindow):
             self.table.selectRow(0)
 
     def on_table_selection_changed(self):
-        selected_rows = self.table.selectedItems()
-        if not selected_rows:
-            return
-        row = selected_rows[0].row()
-        if 0 <= row < len(self.current_filtered_tools):
-            self.selected_tool = self.current_filtered_tools[row]
-            # Update hero card for selected tool
-            self.hero_tool_name.setText(self.selected_tool["folder"])
-            self.hero_details.setText(
-                f"Type: {self.selected_tool['type']}  |  Version: v{self.selected_tool['ver']}  |  Generation: {self.selected_tool['generation']}"
-            )
-            self.hero_path.setText(f"Executable: {self.selected_tool['exe_path']}")
-            
-            has_exe = bool(self.selected_tool["exe"] and os.path.exists(self.selected_tool["exe_path"]))
-            self.btn_hero_launch.setEnabled(has_exe)
-            self.btn_hero_launch.setText(f"RUN {self.selected_tool['exe']}" if has_exe else "EXE NOT FOUND")
+        items = self.table.selectedItems()
+        row = items[0].row() if items else -1
+        selected = self._matches[row] if 0 <= row < len(self._matches) else None
+        self.update_hero_card(selected)
 
-    def update_hero_card(self, best_match, is_search=False):
-        if not best_match:
-            self.match_status_badge.setText("NO COMPATIBLE FIT TOOL FOUND")
-            self.match_status_badge.setStyleSheet("background: #ff3344; color: white;")
-            self.match_score_label.setText("")
-            self.hero_tool_name.setText("No Matching Tool Available for This Version")
-            self.hero_details.setText("Please check your entered version or try searching with major version (e.g. 16, 12, 11).")
-            self.hero_path.setText("")
-            self.btn_hero_launch.setEnabled(False)
-            self.btn_hero_folder.setEnabled(False)
-            return
-            
-        score, tool, reason = best_match
-        self.selected_tool = tool
-        
-        if is_search:
-            if score >= 120:
-                self.match_status_badge.setText("EXACT / PERFECT COMPATIBLE MATCH")
-                self.match_status_badge.setStyleSheet("background: #00e676; color: #041208; font-weight: bold;")
-            elif score >= 60:
-                self.match_status_badge.setText("RECOMMENDED COMPATIBLE FIT TOOL")
-                self.match_status_badge.setStyleSheet("background: #00d2ff; color: #021a24; font-weight: bold;")
+    def update_hero_card(self, match):
+        self.selected_tool = match[1] if match else None
+        self.btn_hero_launch.setEnabled(bool(match))
+        self.btn_hero_folder.setEnabled(bool(match))
+        self.match_score_label.clear()
+        if not match:
+            self.match_status_badge.setText("NO SELECTION")
+            self.match_status_badge.setStyleSheet("background: #392d1c; color: #ffd08a;")
+            if not self.all_tools:
+                title = "No FIT tools found"
+                help_text = "Choose a trusted tools directory with one subfolder per package, then re-scan."
+            elif not self._matches:
+                title = "No matching tool"
+                help_text = "Try a shorter version such as 15.0, or clear the search."
             else:
-                self.match_status_badge.setText("CLOSEST AVAILABLE MATCH")
-                self.match_status_badge.setStyleSheet("background: #ffb300; color: #211500; font-weight: bold;")
-            self.match_score_label.setText(f"Match Criteria: {reason}")
+                title = "Select a tool"
+                help_text = "Click a package to see its details."
+            self.hero_tool_name.setText(title)
+            self.hero_details.setText(help_text)
+            self.hero_path.clear()
+            for label in (self.hero_tool_name, self.hero_details, self.hero_path):
+                label.setToolTip("")
+            self.btn_hero_launch.setText("RUN TOOL")
+            return
+
+        _, tool, reason = match
+        self.match_status_badge.setText(reason)
+        if reason == "SAME BRANCH ONLY":
+            self.match_status_badge.setStyleSheet("background: #392d1c; color: #ffd08a;")
+            self.match_score_label.setText("No exact build installed. Check the tool version before launching.")
         else:
-            self.match_status_badge.setText("SELECTED FLASH IMAGE TOOL")
             self.match_status_badge.setStyleSheet("background: #1e293b; color: #00d2ff; font-weight: bold;")
-            self.match_score_label.setText("")
-            
         self.hero_tool_name.setText(tool["folder"])
+        version = "v" + tool["ver"] if tool["ver"] else "Not listed"
         self.hero_details.setText(
-            f"Type: {tool['type']}  |  Version: v{tool['ver']}  |  Generation: {tool['generation']}"
+            f"Type: {tool['type']}  |  Version: {version}  |  Generation: {tool['generation']}"
         )
         self.hero_path.setText(f"Executable: {tool['exe_path']}")
-        
-        has_exe = bool(tool["exe"] and os.path.exists(tool["exe_path"]))
-        self.btn_hero_launch.setEnabled(has_exe)
-        self.btn_hero_folder.setEnabled(True)
-        self.btn_hero_launch.setText(f"RUN {tool['exe']}" if has_exe else "EXE NOT FOUND")
+        for label in (self.hero_tool_name, self.hero_details, self.hero_path):
+            label.setToolTip(label.text())
+        self.btn_hero_launch.setText(f"RUN {tool['exe']}")
+
+    def launch_row(self, item):
+        if item is not None and 0 <= item.row() < len(self._matches):
+            self.table.selectRow(item.row())
+            self.launch_current_tool()
+
+    def _selected_executable(self):
+        if self.selected_tool is None:
+            return None
+        path = Path(self.selected_tool["exe_path"])
+        if _valid_executable(self.tools_dir, path):
+            return path
+        self.table.clearSelection()
+        QMessageBox.warning(self, "FITC Picker", "The selected tool is unavailable. Re-scan the directory.")
+        return None
 
     def launch_current_tool(self):
-        if not self.selected_tool:
+        path = self._selected_executable()
+        if path is None:
             return
-        exe_path = self.selected_tool["exe_path"]
-        if not exe_path or not os.path.exists(exe_path):
-            QMessageBox.critical(self, "Error", f"Executable not found:\n{exe_path}")
-            return
-            
         try:
-            folder = os.path.dirname(exe_path)
-            subprocess.Popen([exe_path], cwd=folder)
-        except Exception as e:
-            QMessageBox.critical(self, "Launch Failed", f"Could not launch executable:\n{str(e)}")
+            # One absolute executable, no shell, image or automatic build arguments.
+            subprocess.Popen([str(path)], cwd=str(path.parent), env=_child_environment())
+        except OSError as exc:
+            QMessageBox.critical(self, "Launch failed", f"Could not open {path}:\n{exc}")
 
     def open_current_folder(self):
-        if not self.selected_tool:
+        path = self._selected_executable()
+        if path is None:
             return
-        folder = self.selected_tool["path"]
-        if os.path.exists(folder):
-            os.startfile(folder)
-        else:
-            QMessageBox.warning(self, "Folder Missing", f"Folder does not exist:\n{folder}")
+        try:
+            os.startfile(str(path.parent))
+        except OSError as exc:
+            QMessageBox.warning(self, "Folder unavailable", str(exc))
+
+    def choose_directory(self):
+        directory = QFileDialog.getExistingDirectory(
+            self, "Select a trusted FIT tools library", str(self.tools_dir)
+        )
+        if directory:
+            self._custom_dir = Path(directory)
+            self.refresh_tools()
+
+    def use_default_library(self):
+        self._custom_dir = None
+        self.refresh_tools()
 
     def refresh_tools(self):
-        self.all_tools = scan_and_index_tools(TOOLS_DIR)
-        self.badge_count.setText(f"TOTAL TOOLS: {len(self.all_tools)}")
+        roots = (self._custom_dir,) if self._custom_dir else tool_roots()
+        self.tools_dir = roots[0]
+        self.all_tools = []
+        for root in roots:
+            tools = scan_and_index_tools(root)
+            if tools:
+                self.tools_dir = root.resolve()
+                self.all_tools = tools
+                break
+        count = len(self.all_tools)
+        self.badge_count.setText(f"TOTAL TOOLS: {count}")
+        self.presets[""].setText(f"ALL ({count})")
+        self.btn_default.setVisible(self._custom_dir is not None)
+        self.status_bar_label.setText(f"Directory: {self.tools_dir}")
+        self.status_bar_label.setToolTip(str(self.tools_dir))
         self.on_search_changed(self.search_input.text())
-        QMessageBox.information(self, "Refreshed", f"Successfully rescanned {len(self.all_tools)} FIT/MFIT packages.")
 
     def apply_dark_theme(self):
         self.setStyleSheet("""
@@ -579,6 +623,10 @@ class FITFinderApp(QMainWindow):
             QWidget {
                 color: #e2e8f0;
                 font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            }
+            QPushButton {
+                margin: 0;
+                text-align: center;
             }
             #headerTitle {
                 color: #00d2ff;
@@ -638,9 +686,14 @@ class FITFinderApp(QMainWindow):
                 color: #a0c0e0;
                 border: 1px solid #223550;
                 border-radius: 4px;
-                padding: 4px 9px;
+                padding: 4px 8px;
                 font-size: 11px;
                 font-weight: 600;
+            }
+            #chipBtn:checked {
+                background-color: #15374b;
+                color: #4de1ff;
+                border: 1px solid #188ba6;
             }
             #chipBtn:hover {
                 background-color: #00d2ff;
@@ -668,7 +721,7 @@ class FITFinderApp(QMainWindow):
                 font-size: 12px;
             }
             #heroPath {
-                color: #5c7490;
+                color: #8ca5c2;
                 font-size: 11px;
                 font-family: Consolas, monospace;
             }
@@ -702,6 +755,10 @@ class FITFinderApp(QMainWindow):
                 background-color: #243852;
                 color: #ffffff;
             }
+            #btnHeroFolder:disabled {
+                color: #62758d;
+                border-color: #283444;
+            }
             #sectionTitle {
                 color: #00d2ff;
                 font-size: 13px;
@@ -727,6 +784,7 @@ class FITFinderApp(QMainWindow):
             }
             QHeaderView::section {
                 background-color: #131e2e;
+                font-family: 'Segoe UI', sans-serif;
                 color: #8da4be;
                 padding: 8px;
                 font-weight: 700;
@@ -735,7 +793,7 @@ class FITFinderApp(QMainWindow):
                 border-bottom: 1px solid #1e324c;
             }
             #statusLabel {
-                color: #5c7490;
+                color: #8ca5c2;
                 font-size: 11px;
             }
             #btnRefresh {
