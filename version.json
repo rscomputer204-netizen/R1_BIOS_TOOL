@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.103",
+    "version": "R1.1.0.104",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
     "changelog": "\u2022 Updated microsoft.py (def MicrosoftBrandPlugin()).\n\u2022 Updated dell_bios_download.py (def search()).\n\u2022 dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 extractor_dialog.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated hp_bios_cache.py (def _root() [NEW]).\n\u2022 Updated hp_bios_dialog.py (def _discard_results()).",
-    "date": "2026-12-26 13:28:35"
+    "date": "2026-12-26 13:29:12"
 }
