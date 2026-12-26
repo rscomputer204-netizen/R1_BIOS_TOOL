@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 
 REFERENCE = 'https://hpia.hpcloud.hp.com/ref'
 MAX_PACKAGE = 512 << 20
+MAX_MATCHED_BOARDS = 12
 UNKNOWN = {'', 'n/a', 'unknown', 'none', '?', 'detecting...'}
 
 
@@ -129,7 +130,7 @@ def _catalog(url, *, brand="HP", expected_size=None, expected_hash=None):
         return ET.parse(xml).getroot()
 
 
-def resolve_platform(root, identity):
+def _matching_platforms(root, identity):
     matches = {}
     model_key = _model_key(identity.model)
     for item in root.findall('Platform'):
@@ -158,12 +159,23 @@ def resolve_platform(root, identity):
     if not matches:
         raise HPError(f'No HP catalog entry matches model: {identity.model or "not found"}; '
                       f'System ID: {identity.board.upper() or "not found"}. Check these against the target PC.')
+    if len(matches) > MAX_MATCHED_BOARDS:
+        raise HPError('Too many possible HP boards. Confirm the System ID first.')
+    return {
+        board: (sorted(names), [url for _, url in sorted(refs, reverse=True)])
+        for board, (names, refs) in sorted(matches.items())
+    }
+
+
+def resolve_platform(root, identity):
+    """Callers asking for one physical board must never get a guessed System ID."""
+    matches = _matching_platforms(root, identity)
     if len(matches) > 1:
-        candidates = ', '.join(sorted(key.upper() for key in matches))
+        candidates = ', '.join(key.upper() for key in matches)
         raise HPError(f'This model matches several HP boards ({candidates}). '
                       'A verified System ID is required; no package was selected.')
     board, (names, refs) = next(iter(matches.items()))
-    return board, sorted(names), [url for _, url in sorted(refs, reverse=True)]
+    return board, names, refs
 
 
 def parse_packages(root, board):
@@ -195,17 +207,53 @@ def parse_packages(root, board):
     return sorted(rows, key=lambda p: p.older)
 
 
-def search(identity, cancelled=lambda: False):
-    board, names, refs = resolve_platform(_catalog(REFERENCE + '/platformList.cab'), identity)
+def _board_releases(board, refs, cancelled):
     last_error = 'No supported OS reference.'
     for url in refs[:3]:
         if cancelled():
             raise HPError('Lookup cancelled.')
         try:
-            return board.upper(), names, parse_packages(_catalog(url), board)
+            packages = parse_packages(_catalog(url), board)
         except (OSError, HPError, ET.ParseError, subprocess.SubprocessError) as error:
             last_error = str(error)
-    raise HPError(last_error)
+            continue
+        if cancelled():
+            raise HPError('Lookup cancelled.')
+        return packages
+    raise HPError(f'HP reference for {board.upper()} unavailable: {last_error}')
+
+
+def search(identity, cancelled=lambda: False):
+    """A shared SoftPaq is not a board ID. Require the same release on every board."""
+    if cancelled():
+        raise HPError('Lookup cancelled.')
+    matches = _matching_platforms(_catalog(REFERENCE + '/platformList.cab'), identity)
+    boards = ' / '.join(board.upper() for board in matches)
+    if len(matches) == 1:
+        board, (names, refs) = next(iter(matches.items()))
+        return boards, names, _board_releases(board, refs, cancelled)
+
+    # Only the exact queried model is common evidence. Do not publish other
+    # products that happen to share one of the individual board IDs.
+    names = sorted({name for models, _ in matches.values() for name in models
+                    if _model_key(name) == _model_key(identity.model)})
+    if not names or not identity.model or identity.board:
+        raise HPError('A verified HP System ID or exact model is required.')
+    common = None
+    for board, (_, refs) in matches.items():
+        # A missing catalog is a hard failure, never permission to skip a board.
+        releases = _board_releases(board, refs, cancelled)
+        # Package equality includes SoftPaq, version, URL, size, SHA-256 and
+        # superseded status. Never promote an older release to Auto Load Latest.
+        if common is None:
+            common = releases
+        else:
+            supported = set(releases)
+            common = [item for item in common if item in supported]
+        if not common:
+            raise HPError(f'No identical HP BIOS for all matching boards ({boards}). '
+                          'Confirm the System ID; no package was selected.')
+    return boards, names, common
 
 
 def _verify_publisher(path, brand='HP'):

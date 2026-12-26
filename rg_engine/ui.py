@@ -38,7 +38,7 @@ class ExtractedFileListDialog(QDialog):
                 pass
 
         # Filter extracted files: ONLY show files with size >= target_bios_size
-        if target_bios_size > 0:
+        if target_bios_size and target_bios_size > 0:
             filtered = [f for f in extracted_files if os.path.getsize(f) >= target_bios_size]
             if filtered:
                 extracted_files = filtered
@@ -63,7 +63,11 @@ class ExtractedFileListDialog(QDialog):
 
         # Subtitle
         primary_fam = self.board_info.get("primary_family")
-        if self.has_match and primary_fam:
+        if self.board_info.get('hp_conflict'):
+            desc_text = self.board_info['details_summary']
+        elif self.board_info.get('hp_rom'):
+            desc_text = f'HP ROM family: {primary_fam}   /   Only matching firmware can be selected.'
+        elif self.has_match and primary_fam:
             desc_text = f"Select BIOS file to apply (Detected Board: {primary_fam}):"
         else:
             desc_text = "Please select the valid BIOS Region file from the list below:"
@@ -109,6 +113,10 @@ class ExtractedFileListDialog(QDialog):
                 item.setText(display_text)
                 item.setForeground(QBrush(QColor("#cbd5e1")))
 
+            if c.get('blocked'):
+                item.setForeground(QBrush(QColor('#8494aa')))
+                item.setText(item.text() + '   [Not compatible]')
+                item.setToolTip(c['reason'])
             self.list_widget.addItem(item)
 
         layout.addWidget(self.list_widget, 1)
@@ -141,16 +149,23 @@ class ExtractedFileListDialog(QDialog):
 
         # No automatic selection: user must explicitly choose from the list
         self.list_widget.setCurrentRow(-1)
+        self.btn_select.setEnabled(False)
 
     def _on_selection_changed(self, row: int):
-        if 0 <= row < len(self.ranked_candidates):
+        valid = 0 <= row < len(self.ranked_candidates)
+        self.btn_select.setEnabled(valid and not self.ranked_candidates[row].get('blocked'))
+        if valid:
             self._update_warning(row)
 
     def _update_warning(self, row: int):
         cand = self.ranked_candidates[row]
         primary_fam = self.board_info.get("primary_family")
 
-        if cand["is_match"]:
+        if cand.get('blocked'):
+            self.lbl_warning.setText(f"<font color='#fbbf78'>{cand['reason']}</font>")
+        elif self.board_info.get('hp_rom'):
+            self.lbl_warning.setText(f"<font color='#38bdf8'>{cand['reason']}</font>")
+        elif cand["is_match"]:
             self.lbl_warning.setText(f"<font color='#38bdf8'>Status: Matches detected motherboard board ({cand['matched_id']})</font>")
         elif primary_fam:
             self.lbl_warning.setText(f"<font color='#f87171'>Warning: Selected file does not match detected board ({primary_fam})</font>")
@@ -164,6 +179,9 @@ class ExtractedFileListDialog(QDialog):
             return
 
         selected_candidate = self.ranked_candidates[row]
+        if selected_candidate.get('blocked'):
+            self._update_warning(row)
+            return
 
         # Safety Check if user selected mismatched file
         if not selected_candidate["is_match"] and self.has_match and self.best_candidate:

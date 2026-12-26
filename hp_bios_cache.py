@@ -33,8 +33,8 @@ def _valid_group(ids, brand):
         # A Lenovo model index entry can pin one installer for multiple Machine Types.
         from lenovo_bios_download import TYPE
         return all(TYPE.fullmatch(item) and item != '0000' for item in ids)
-    # Dell search returns only packages common to every matched System ID.
-    limit = 12 if brand == 'Dell' else 1
+    # HP and Dell search only return releases shared by ALL matching System IDs.
+    limit = hp.MAX_MATCHED_BOARDS if brand == 'HP' else (12 if brand == 'Dell' else 1)
     return len(ids) <= limit and all(map(_valid_board, ids))
 
 
@@ -166,7 +166,7 @@ def saved_selection(identity, *, brand='HP'):
     if (board and not _valid_group([board], brand)) or (not board and not model):
         return None
     folders = [root / board] if board else root.glob('????*')
-    if board and brand in ('Dell', 'Lenovo'):
+    if board and brand in ('HP', 'Dell', 'Lenovo'):
         folders.extend(root.glob('????+*'))
     matches = []
     for folder in folders:

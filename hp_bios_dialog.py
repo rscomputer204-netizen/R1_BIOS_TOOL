@@ -240,6 +240,11 @@ class HPBiosDialog(QDialog):
         self.board.setToolTip(board)
         self.board.show()
         self.models.setText('  /  '.join(models))
+        if self.brand == 'HP' and len(ids) > 1:
+            hint = 'Common SoftPaqs only  ·  Exact board not confirmed'
+            if self.packages and self.packages[0].older:
+                hint += '  ·  Older releases only'
+            self.models.setText(f'{models[0]}  ·  {hint}')
         if self.brand == 'Lenovo':
             self.models.setText(self.models.text() + '  ·  Current catalog release only')
         if self.model_lookup:

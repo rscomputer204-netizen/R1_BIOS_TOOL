@@ -8768,10 +8768,13 @@ class BiosServiceTool(QMainWindow):
             return
         from extractor_dialog import HpRgExtractorDialog
         from rg_engine.extractor import extract_bios_package, list_extracted_files
-        from rg_engine.ui import ExtractedFileListDialog
-        from rg_engine.validator import validate_and_trim
-        from rg_engine.replacer import replace_bios_region
-        import time
+        from tempfile import TemporaryDirectory
+
+        stamp = self._bios_file_stamp(self.current_bios_file)
+        if not stamp:
+            self.log_to_terminal('[ERROR] Load a readable main BIOS backup first.')
+            return
+        backup = str(stamp[0])
 
         # Pre-set browse directory to workspace directory if available (no auto-selection)
         init_dir = getattr(self, "last_directory", "")
@@ -8806,13 +8809,31 @@ class BiosServiceTool(QMainWindow):
         self.log_to_terminal(f"[ACTION] Extracting Official Package: {os.path.basename(exe_path)}")
 
         def _run_pipeline():
+            nonlocal workspace
             try:
-                # Step 1: Decompile Backup BIOS first using Intel Flash Image Tool (FIT)
+                if not self._rg_target_current(stamp, source):
+                    raise ValueError('Backup changed. Reopen BIOS RG Fix.')
+                # This specific HP layout has an independent component directory.
+                # Never fall back to a generic slice or try to run a T70 installer.
+                if brand == 'HP':
+                    from rg_engine import hp_t70
+                    if hp_t70.is_target(backup):
+                        if workspace is None:
+                            workspace = TemporaryDirectory(prefix='r1-t70-', ignore_cleanup_errors=True)
+                        self.progress_signal.emit(25)
+                        self.log_to_terminal('[ACTION] HP T70: checking main SPI and signed SoftPaq. BIOS copy only.')
+                        review = hp_t70.prepare(backup, exe_path, workspace.name, package, self.log_to_terminal)
+                        self.progress_signal.emit(60)
+                        self.rg_exe_files_ready.emit((list(map(str, review.files)), workspace, source, stamp, review))
+                        return
+
+                # Other machines retain the existing Intel FIT requirement.
                 from all_rg_clean_engine import decompile_backup_bios_with_fit
                 self.progress_signal.emit(15)
                 self.log_to_terminal("[ACTION] Step 1: Running Intel FIT Decompile on Backup BIOS...")
-                decomp_ctx = decompile_backup_bios_with_fit(self.current_bios_file, log_cb=self.log_to_terminal)
-                self._pending_decomp_ctx = decomp_ctx
+                decomp_ctx = decompile_backup_bios_with_fit(backup, log_cb=self.log_to_terminal)
+                if not decomp_ctx or not decomp_ctx.get('success'):
+                    raise ValueError((decomp_ctx or {}).get('error') or 'Intel FIT could not decompose this backup.')
                 self.progress_signal.emit(35)
 
                 # Step 2: Extract Official Vendor Package
@@ -8839,7 +8860,7 @@ class BiosServiceTool(QMainWindow):
                 
                 # Use a proper Signal to send the file list safely to the main thread.
                 # The extracted files live beside the EXE; keep their workspace through selection.
-                self.rg_exe_files_ready.emit((extracted_files, workspace, source))
+                self.rg_exe_files_ready.emit((extracted_files, workspace, source, stamp, decomp_ctx))
 
             except Exception as e:
                 if workspace:
@@ -8850,10 +8871,24 @@ class BiosServiceTool(QMainWindow):
 
         threading.Thread(target=_run_pipeline, daemon=True).start()
 
+    def _rg_target_current(self, stamp, source):
+        return (stamp is not None and self._bios_file_stamp(self.current_bios_file) == stamp
+                and (source is None or (self._bios_dmi_source is source and self._bios_available(source[1]['Brand']))))
+
     @Slot(object)
     def _show_rg_exe_selection_dialog(self, result):
         from rg_engine.ui import ExtractedFileListDialog
-        extracted_files, workspace, source = result
+        extracted_files, workspace, source, stamp, context = result
+        if not self._rg_target_current(stamp, source):
+            self.log_to_terminal('[ERROR] Backup changed. No output created.')
+            if workspace:
+                workspace.cleanup()
+            self.is_task_running = False
+            self.initiate_loader_stop(0)
+            return
+        if not isinstance(context, dict):
+            self._review_t70_copy(extracted_files, workspace, source, stamp, context)
+            return
         
         target_size = 0
         if hasattr(self, 'current_regions_map') and self.current_regions_map:
@@ -8875,13 +8910,11 @@ class BiosServiceTool(QMainWindow):
         self._handle_loading_state(True, "Validating Region...")
 
         def _run_validation_and_replace():
-            from all_rg_clean_engine import perform_bios_rg_exe_with_fit, decompile_backup_bios_with_fit
+            from all_rg_clean_engine import perform_bios_rg_exe_with_fit
             try:
-                if source and (not self._bios_available(source[1]['Brand']) or self._bios_dmi_source is not source):
+                if not self._rg_target_current(stamp, source):
                     raise ValueError('BIOS target changed. Run Extract DMI again.')
-                decomp_ctx = getattr(self, "_pending_decomp_ctx", None)
-                if not decomp_ctx:
-                    decomp_ctx = decompile_backup_bios_with_fit(self.current_bios_file, log_cb=self.log_to_terminal)
+                decomp_ctx = context
 
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 orig_base = os.path.splitext(os.path.basename(self.current_bios_file))[0]
@@ -8935,6 +8968,75 @@ class BiosServiceTool(QMainWindow):
                 QMetaObject.invokeMethod(self, "initiate_loader_stop", Qt.ConnectionType.QueuedConnection, Q_ARG(int, 1000))
 
         threading.Thread(target=_run_validation_and_replace, daemon=True).start()
+
+    def _review_t70_copy(self, files, workspace, source, stamp, review):
+        """Explicit review and Save As. Leave the loaded backup open and unchanged."""
+        from rg_engine import hp_t70
+        from rg_engine.ui import ExtractedFileListDialog
+
+        def finish():
+            workspace.cleanup()
+            self.is_task_running = False
+            QMetaObject.invokeMethod(self, 'initiate_loader_stop', Qt.ConnectionType.QueuedConnection, Q_ARG(int, 0))
+
+        writing = False
+        try:
+            if not isinstance(review, hp_t70.Review) or review.backup != stamp[0]:
+                raise ValueError('Invalid T70 review. Reopen the backup.')
+            picker = ExtractedFileListDialog(files, str(review.backup), 16 << 20, parent=self)
+            picker.setWindowTitle('HP T70  /  Select BIOS for a test copy')
+            try:
+                if picker.exec() != QDialog.Accepted or not picker.selected_file:
+                    self.log_to_terminal('[INFO] T70 selection cancelled. No output created.')
+                    return
+                selected = picker.selected_file
+            finally:
+                picker.deleteLater()
+            response = QMessageBox.warning(
+                self, 'HP T70  /  New test copy only',
+                f'HP ProBook 450 G8  ·  {review.number.upper()}\n'
+                f'T70 BIOS: {review.original} → {review.version}\n\n'
+                'Create a separate 32 MiB main image? Original device data and ME will be preserved. '
+                'EC is not updated. This is not an HP installer or a FIT rebuild.\n\n'
+                'Not hardware-tested. This does not confirm a fix for Endpoint Security errors. No flashing.',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if response != QMessageBox.StandardButton.Yes:
+                return
+            suggested = review.backup.with_name(f'{review.backup.stem}_T70_{review.version}_MAIN_TEST.bin')
+            name, _ = QFileDialog.getSaveFileName(
+                self, 'Save a new HP T70 test copy', str(suggested), 'BIOS test copy (*.bin)')
+            if not name:
+                return
+            if Path(name).exists():
+                raise ValueError('Nothing overwritten. Choose a new BIN filename.')
+            if not self._rg_target_current(stamp, source):
+                raise ValueError('Backup changed. No output created.')
+            self._handle_loading_state(True, 'Verifying T70 test copy...')
+            self.progress_signal.emit(75)
+
+            def export():
+                try:
+                    report = hp_t70.save_copy(review, selected, name)
+                    self.progress_signal.emit(100)
+                    self.log_to_terminal(f'[SUCCESS] T70 test copy saved: {name}')
+                    self.log_to_terminal(f"[INFO] {report['fields']} device fields, NVRAM and ME match the original.")
+                    self.log_to_terminal(f"[INFO] SHA-256: {report['sha256']}")
+                    self.log_to_terminal('[WARNING] No EC update, ME clean, flashing or hardware boot test.')
+                except Exception as error:
+                    self.log_to_terminal(f'[ERROR] HP T70 export stopped: {error}')
+                finally:
+                    finish()
+
+            threading.Thread(target=export, daemon=True).start()
+            writing = True
+        except Exception as error:
+            self.log_to_terminal(f'[ERROR] HP T70 review stopped: {error}')
+            QMessageBox.warning(self, 'HP T70', str(error))
+        finally:
+            if not writing:
+                finish()
 
     def open_password_remove_dialog(self):
         """Open the PasswordRemoverDialog for automated multi-brand password removal."""

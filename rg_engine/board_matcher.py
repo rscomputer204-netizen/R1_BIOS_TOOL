@@ -10,6 +10,58 @@ import os
 import re
 import math
 from pathlib import Path
+import struct
+from uuid import UUID
+
+# HP business notebook ROM records precede both copies of the firmware. A
+# free-text match such as "FSEQ Ver..." belongs to a component, not the BIOS.
+_HP_RECORD = re.compile(
+    rb'\x40\x01\x00\x00\x34\x02\x00\x00\x02\x00{7}'
+    rb'([A-Z][0-9]{2})\x00{13}'
+)
+_HP_T70_RESOURCE = UUID('25ac6ff3-ab46-4e85-998f-ca09cfd768a6').bytes_le
+
+
+def hp_rom_identity(data):
+    """Return (family, version) or None. Distinguish conflicts from absent records."""
+    records = {}
+    for match in _HP_RECORD.finditer(data):
+        if match.end() + 16 > len(data):
+            continue
+        year, month, day, minor, patch, extra, major = struct.unpack_from('<I6H', data, match.end())
+        if not (2000 <= year <= 2099 and 1 <= month <= 12 and 1 <= day <= 31):
+            continue
+        if not (1 <= major <= 99 and minor <= 99 and patch <= 99 and extra == 0):
+            continue
+        family = match[1].decode('ascii')
+        records.setdefault(family, []).append(f'{major:02}.{minor:02}.{patch:02}')
+    if len(records) > 1:
+        raise ValueError('Conflicting HP ROM families in the same file.')
+    if not records:
+        return None
+    family, versions = next(iter(records.items()))
+    if len(versions) < 2:
+        return None
+    # A recovery bank can be older. Report a version only if the copies agree.
+    return family, versions[0] if len(set(versions)) == 1 else None
+
+
+def _hp_member_status(path, family, size):
+    if not 0 < size <= 128 << 20:
+        return False, 'Invalid HP firmware size.'
+    try:
+        data = Path(path).read_bytes()
+        record = hp_rom_identity(data)
+    except (OSError, ValueError):
+        return False, 'Unavailable or conflicting HP firmware records.'
+    if not record:
+        return False, f'No confirmed HP {family} ROM records.'
+    if record[0] != family:
+        return False, f'Package contains {record[0]}; backup requires {family}.'
+    if family == 'T70' and data.count(_HP_T70_RESOURCE) != 2:
+        return False, 'HP T70 UEFI resource ID could not be confirmed.'
+    return True, f'HP {family} ROM family matches the backup. Layout checks still required.'
+
 
 
 def format_size(size_bytes: int) -> str:
@@ -49,6 +101,23 @@ def detect_board_info(orig_bios_path_or_data) -> dict:
         data = bytes(orig_bios_path_or_data)
 
     if not data:
+        return info
+
+    # Prefer verified ROM records over marketing, ME or network component strings.
+    try:
+        rom = hp_rom_identity(data)
+    except ValueError as error:
+        info.update(detected_brand='HP', hp_conflict=True, details_summary=str(error))
+        return info
+    if rom:
+        family, version = rom
+        info.update(
+            detected_brand='HP', primary_family=family, primary_version=version,
+            hp_rom=True, board_families=[{'family': family, 'version': version}],
+            details_summary=f'HP ROM family: {family}' + (f' (v{version})' if version else ''),
+        )
+        if family == 'T70' and data.count(_HP_T70_RESOURCE) != 2:
+            info.update(hp_conflict=True, details_summary='Use the full HP T70 main backup, not an EC copy.')
         return info
 
     # 1. Brand Detection (Strict multi-byte signatures)
@@ -91,7 +160,7 @@ def detect_board_info(orig_bios_path_or_data) -> dict:
             'AMD', 'VERSION', 'FLASH', 'BUILD', 'SION', 'CODE', 'SIGN', 'ME',
             'IP', 'TCP', 'UDP', 'HTTP', 'IPV4', 'IPV6', 'STACK', 'DRIVER',
             'SERVER', 'CLIENT', 'TYPE2', 'REV', 'TYPE', 'DATA', 'FILE', 'BIOS',
-            'BOOT', 'CORE', 'SYS', 'ACPI', 'TABLE', 'TABLES'
+            'BOOT', 'CORE', 'SYS', 'ACPI', 'TABLE', 'TABLES', 'FSEQ'
         }
 
         for fam_bytes, ver_bytes in fam_matches:
@@ -176,6 +245,21 @@ def evaluate_candidate(cand_path: str, orig_data: bytes, board_info: dict) -> di
     matched_id = None
     reason = "No board identifier match found."
     is_match = False
+
+    # A different HP ROM family may share a reset vector and identical size.
+    # Never let filename, size, CPU or vector heuristics outweigh the ROM records.
+    if board_info.get('hp_conflict') or board_info.get('hp_rom'):
+        family = board_info.get('primary_family')
+        if board_info.get('hp_conflict'):
+            matched, reason = False, board_info['details_summary']
+        else:
+            matched, reason = _hp_member_status(cand_path_safe, family, size_bytes)
+        return {
+            'path': cand_path, 'filename': filename, 'token': cand_token,
+            'size_bytes': size_bytes, 'size_str': size_str, 'cand_version': cand_version,
+            'score': 100 if matched else 0, 'is_match': matched, 'blocked': not matched,
+            'matched_id': family if matched else '', 'reason': reason,
+        }
 
     # Check Reset Vector match against original dump
     if orig_data and len(orig_data) >= 64 and size_bytes >= 64:

@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.107",
+    "version": "R1.1.0.108",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated R1_BIOS_TOOL.spec.\n\u2022 Updated build.py (def banner()).\n\u2022 push_to_github: Added smart change detector and automated release description generator.\n\u2022 push_to_github: Added smart change detector and automated release description generator.\n\u2022 Added new module: push_pillow_test.py",
-    "date": "2026-12-26 13:55:08"
+    "changelog": "HP BIOS Download: show only identical, verified SoftPaqs shared by every matching System ID.\nHP ProBook 450 G8 T70: check ROM family, signed package and 14 firmware volumes; block incompatible files and EC backups.\nHP RG Fix: save a separate main BIOS test copy with the original device data, NVRAM and ME. No EC update, ME clean or flashing. Hardware boot not verified.",
+    "date": "2026-12-26 14:58:42"
 }
