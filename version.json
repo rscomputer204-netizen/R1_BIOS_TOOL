@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.109",
+    "version": "R1.1.0.110",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "Utilities: FITC Picker opens the installed Intel FIT, FITC and MFIT library without loading a BIOS.\nSearch by version or family, check the selected executable, then use Run or double-click to open it. Same-branch alternatives are labeled separately.\nChoose a trusted tool library, re-scan it or open the selected tool folder. Intel tools are not downloaded or bundled in this update.",
-    "date": "2026-12-26 17:26:37"
+    "changelog": "FITC Picker: drop a local BIOS backup into FIT, FITC or MFIT. Keep R1 open until the copy finishes.\nWhen the tool log confirms the source and completed output, R1 saves a separate folder beside the backup without overwriting existing folders.\nDecompile Location shows the saved path. Open Decompile Folder opens the result instead of the tool installation folder.",
+    "date": "2026-12-26 19:35:24"
 }

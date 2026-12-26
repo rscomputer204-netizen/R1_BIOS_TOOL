@@ -4,10 +4,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
-from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtCore import Qt, QSignalBlocker, Signal, Slot
 from PySide6.QtGui import QColor, QCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFileDialog, QFrame, QHeaderView,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from fit_decompile_session import DecompileSession, prepare_launch
 from path_utils import get_app_root
 
 
@@ -161,6 +163,9 @@ def _child_environment():
 
 
 class FITFinderApp(QMainWindow):
+    # Worker threads only deliver data. All widget updates run on the Qt thread.
+    output_changed = Signal(str, int, str, object)
+
     def __init__(self, parent=None, tools_dir=None):
         super().__init__(parent, Qt.WindowType.Window)
         self._custom_dir = Path(tools_dir) if tools_dir else None
@@ -168,6 +173,9 @@ class FITFinderApp(QMainWindow):
         self.current_filtered_tools = []
         self.selected_tool = None
         self._matches = []
+        self._next_run = 0
+        self._runs = {}
+        self.output_changed.connect(self._receive_output)
         self.setWindowTitle("FITC Picker  |  Intel Flash Image Tool (FIT, FITC & MFIT)")
         self.setMinimumSize(900, 570)
         area = self.screen().availableGeometry()
@@ -191,7 +199,7 @@ class FITFinderApp(QMainWindow):
         title_label = QLabel("INTEL FLASH IMAGE TOOL FINDER")
         title_label.setObjectName("headerTitle")
         
-        sub_title = QLabel("Search installed Intel FIT, FITC & MFIT versions and launch a tool manually.")
+        sub_title = QLabel("Run a tool, then drop your backup into FIT. Keep R1 open until the output is saved.")
         sub_title.setObjectName("headerSub")
         
         header_title_layout.addWidget(title_label)
@@ -298,6 +306,7 @@ class FITFinderApp(QMainWindow):
         
         self.hero_path = QLabel("")
         self.hero_path.setObjectName("heroPath")
+        self.hero_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         for label in (self.hero_tool_name, self.hero_details, self.hero_path):
             label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             label.setTextFormat(Qt.PlainText)
@@ -316,10 +325,11 @@ class FITFinderApp(QMainWindow):
         self.btn_hero_launch.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_hero_launch.clicked.connect(self.launch_current_tool)
         
-        self.btn_hero_folder = QPushButton("OPEN TOOL FOLDER")
+        self.btn_hero_folder = QPushButton("OPEN DECOMPILE FOLDER")
         self.btn_hero_folder.setObjectName("btnHeroFolder")
         self.btn_hero_folder.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_hero_folder.clicked.connect(self.open_current_folder)
+        self.btn_hero_folder.setEnabled(False)
+        self.btn_hero_folder.clicked.connect(self.open_decompile_folder)
         
         hero_actions_layout.addWidget(self.btn_hero_launch)
         hero_actions_layout.addWidget(self.btn_hero_folder)
@@ -512,7 +522,7 @@ class FITFinderApp(QMainWindow):
     def update_hero_card(self, match):
         self.selected_tool = match[1] if match else None
         self.btn_hero_launch.setEnabled(bool(match))
-        self.btn_hero_folder.setEnabled(bool(match))
+        self.btn_hero_folder.setEnabled(False)
         self.match_score_label.clear()
         if not match:
             self.match_status_badge.setText("NO SELECTION")
@@ -529,6 +539,7 @@ class FITFinderApp(QMainWindow):
             self.hero_tool_name.setText(title)
             self.hero_details.setText(help_text)
             self.hero_path.clear()
+            self.btn_hero_folder.setToolTip("")
             for label in (self.hero_tool_name, self.hero_details, self.hero_path):
                 label.setToolTip("")
             self.btn_hero_launch.setText("RUN TOOL")
@@ -546,8 +557,8 @@ class FITFinderApp(QMainWindow):
         self.hero_details.setText(
             f"Type: {tool['type']}  |  Version: {version}  |  Generation: {tool['generation']}"
         )
-        self.hero_path.setText(f"Executable: {tool['exe_path']}")
-        for label in (self.hero_tool_name, self.hero_details, self.hero_path):
+        self._show_decompile_location()
+        for label in (self.hero_tool_name, self.hero_details):
             label.setToolTip(label.text())
         self.btn_hero_launch.setText(f"RUN {tool['exe']}")
 
@@ -566,22 +577,86 @@ class FITFinderApp(QMainWindow):
         QMessageBox.warning(self, "FITC Picker", "The selected tool is unavailable. Re-scan the directory.")
         return None
 
+    def _show_decompile_location(self):
+        if not self.selected_tool:
+            return
+        key = self.selected_tool["exe_path"]
+        hint = "Run the tool and drop a BIOS backup into FIT."
+        run, status, directory = self._runs.get(key, (0, hint, None))
+        if directory is not None and not self._output_exists(directory):
+            status = "The saved folder is no longer available."
+            directory = None
+            self._runs[key] = (run, status, None)
+        available = directory is not None
+        location = f"Decompile Location: {directory if available else status}"
+        self.hero_path.setText(location)
+        self.hero_path.setToolTip(location)
+        self.hero_path.setStyleSheet("color: #50e5ca;" if available else "")
+        self.btn_hero_folder.setEnabled(available)
+        self.btn_hero_folder.setToolTip(str(directory) if available else status)
+
+    @staticmethod
+    def _output_exists(directory):
+        try:
+            return directory.is_dir() and directory.resolve(strict=True) == directory
+        except (OSError, RuntimeError):
+            return False
+
+    @Slot(str, int, str, object)
+    def _receive_output(self, key, run, status, directory):
+        # Never let a late event from an older launch replace this tool's latest path.
+        if self._runs.get(key, (None,))[0] != run:
+            return
+        self._runs[key] = (run, status, directory)
+        if self.selected_tool and self.selected_tool["exe_path"] == key:
+            self._show_decompile_location()
+
     def launch_current_tool(self):
         path = self._selected_executable()
         if path is None:
             return
-        try:
-            # One absolute executable, no shell, image or automatic build arguments.
-            subprocess.Popen([str(path)], cwd=str(path.parent), env=_child_environment())
-        except OSError as exc:
-            QMessageBox.critical(self, "Launch failed", f"Could not open {path}:\n{exc}")
+        key = self.selected_tool["exe_path"]
+        self._next_run += 1
+        run = self._next_run
+        self._runs[key] = (run, "Starting FIT...", None)
+        self._show_decompile_location()
 
-    def open_current_folder(self):
-        path = self._selected_executable()
-        if path is None:
+        def report(message, directory):
+            try:
+                self.output_changed.emit(key, run, message, directory)
+            except RuntimeError:
+                # R1 can close while the external app is still running.
+                pass
+
+        working_exe = None
+        try:
+            working_exe = prepare_launch(path)
+            session = DecompileSession(path, working_exe, report)
+            process = subprocess.Popen(
+                [str(working_exe)], cwd=str(working_exe.parent), env=_child_environment()
+            )
+        except (OSError, RuntimeError) as exc:
+            if working_exe is not None:
+                shutil.rmtree(working_exe.parent, ignore_errors=True)
+            report("Launch failed. No output folder.", None)
+            QMessageBox.critical(self, "Launch failed", f"Could not open {path}:\n{exc}")
+            return
+        report("Waiting for a backup in FIT...", None)
+        try:
+            session.start(process)
+        except RuntimeError:
+            report(f"Cannot monitor FIT. Temporary workspace: {session.work}", None)
+
+    def open_decompile_folder(self):
+        if not self.selected_tool:
+            return
+        key = self.selected_tool["exe_path"]
+        _, _, directory = self._runs.get(key, (0, "", None))
+        if directory is None or not self._output_exists(directory):
+            self._show_decompile_location()
             return
         try:
-            os.startfile(str(path.parent))
+            os.startfile(str(directory))
         except OSError as exc:
             QMessageBox.warning(self, "Folder unavailable", str(exc))
 

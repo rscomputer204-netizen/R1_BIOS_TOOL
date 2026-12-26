@@ -11,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QWidget
 
+import fit_decompile_session as sessions
 import fit_tool_finder as finder
 
 
@@ -28,12 +29,18 @@ class FITCPickerTest(unittest.TestCase):
         process = patch.object(finder.subprocess, "Popen")
         self.launch = process.start()
         self.addCleanup(process.stop)
+        watch = patch.object(sessions.DecompileSession, "start", autospec=True)
+        self.watch = watch.start()
+        self.addCleanup(watch.stop)
+        temp_root = patch.object(tempfile, "tempdir", str(self.root))
+        temp_root.start()
+        self.addCleanup(temp_root.stop)
 
     def package(self, folder, exe="fit.exe", library=None):
         directory = (library or self.library) / folder
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / exe
-        path.touch()
+        path.write_bytes(folder.encode())
         return path
 
     def picker(self, parent=None):
@@ -128,8 +135,12 @@ class FITCPickerTest(unittest.TestCase):
             window.btn_hero_launch.click()
             self.launch.assert_called_once()
             args, kwargs = self.launch.call_args
-            self.assertEqual(args, ([str(second)],))
-            self.assertEqual(kwargs["cwd"], str(second.parent))
+            self.assertEqual(len(args[0]), 1)
+            launched = Path(args[0][0])
+            self.assertNotEqual(launched.parent, second.parent)
+            self.assertEqual(launched.name, second.name)
+            self.assertEqual(launched.read_bytes(), second.read_bytes())
+            self.assertEqual(kwargs["cwd"], str(launched.parent))
             self.assertFalse(kwargs.get("shell", False))
             for key in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM", "PYTHONHOME"):
                 self.assertNotIn(key, kwargs["env"])
@@ -137,11 +148,171 @@ class FITCPickerTest(unittest.TestCase):
         self.assertEqual(Path.cwd(), cwd)
         with patch.object(finder.os, "startfile", create=True) as open_folder:
             window.btn_hero_folder.click()
-            open_folder.assert_called_once_with(str(second.parent))
+            open_folder.assert_not_called()
+            self.assertFalse(window.btn_hero_folder.isEnabled())
+            self.assertEqual(window.btn_hero_folder.text(), "OPEN DECOMPILE FOLDER")
+            self.assertNotIn(str(second), window.hero_path.text())
         window.table.itemDoubleClicked.emit(window.table.item(0, 1))
         self.assertEqual(self.launch.call_count, 2)
-        self.assertEqual(self.launch.call_args.args, ([str(first)],))
+        self.assertEqual(self.watch.call_count, 2)
+        other = Path(self.launch.call_args.args[0][0])
+        self.assertNotEqual(other.parent, launched.parent)
+        self.assertEqual(other.read_bytes(), first.read_bytes())
         self.assertEqual(window.selected_tool["exe_path"], str(first))
+
+    def begin_run(self, version="15.0.35.1951", exe="fit.exe"):
+        self.package("A FIT v" + version, exe)
+        window = self.picker()
+        window.btn_hero_launch.click()
+        session = self.watch.call_args.args[0]
+        self.assertFalse(window.btn_hero_folder.isEnabled())
+        return window, session
+
+    def backup(self, name="Board A.BIN", parent="Input folder"):
+        directory = self.root / parent
+        directory.mkdir(exist_ok=True)
+        source = directory / name
+        source.write_bytes(b"unchanged backup")
+        return source
+
+    def result_tree(self, session, source, modular=False, data=b"region"):
+        folder = session.work / source.stem
+        region = folder / ("Decompose" if modular else "Decomp")
+        region.mkdir(parents=True, exist_ok=True)
+        (region / "BIOS Region.bin").write_bytes(data)
+        mapped = (region if modular else folder) / (source.stem + ".map")
+        mapped.write_bytes(b"map for " + data)
+        return mapped
+
+    def settle(self, session):
+        with patch.object(sessions.time, "monotonic", return_value=10):
+            session.poll()
+        with patch.object(sessions.time, "monotonic", return_value=11):
+            session.poll()
+        self.app.processEvents()
+
+    def test_gui_drop_and_open_output_not_tool(self):
+        window, session = self.begin_run()
+        source = self.backup("Test v2.1.BIN", "বাংলা ফোল্ডার")
+        mapped = self.result_tree(session, source)
+        log = session.work / "fit.log"
+        log.write_text(f"Loading {source}\nWriting map file {mapped}\n", encoding="utf-8")
+        self.settle(session)
+        destination = source.with_suffix("")
+        self.assertEqual((destination / mapped.name).read_bytes(), mapped.read_bytes())
+        self.assertEqual((destination / "Decomp" / "BIOS Region.bin").read_bytes(), b"region")
+        self.assertEqual(source.read_bytes(), b"unchanged backup")
+        self.assertTrue(window.btn_hero_folder.isEnabled())
+        self.assertIn(str(destination), window.hero_path.text())
+        with patch.object(finder.os, "startfile", create=True) as shell:
+            window.btn_hero_folder.click()
+            shell.assert_called_once_with(str(destination))
+            destination.rename(source.parent / "moved")
+            window.btn_hero_folder.click()
+            self.assertFalse(window.btn_hero_folder.isEnabled())
+            self.assertEqual(shell.call_count, 1)
+        session._finish()
+        self.assertFalse(session.work.exists())
+        self.assertTrue((source.parent / "moved").is_dir())
+
+    def test_existing_output_and_same_basename_different_backup(self):
+        window, session = self.begin_run()
+        first = self.backup(parent="First")
+        old = first.with_suffix("")
+        old.mkdir()
+        (old / "keep.txt").write_text("old")
+        mapped = self.result_tree(session, first)
+        session.feed(f"Loading {first}")
+        session.feed(f"Writing map file {mapped}")
+        self.settle(session)
+        result1 = first.parent / (first.stem + " (2)")
+        self.assertTrue(result1.is_dir())
+        self.assertEqual((old / "keep.txt").read_text(), "old")
+        second = self.backup(parent="Second")
+        session.feed(f"Loading {second}")
+        self.assertFalse(window.btn_hero_folder.isEnabled())
+        session.feed(f"Writing map file {mapped}")
+        self.settle(session)
+        self.assertFalse(second.with_suffix("").exists())
+        self.result_tree(session, second, data=b"another region")
+        self.settle(session)
+        self.assertEqual((result1 / "Decomp" / "BIOS Region.bin").read_bytes(), b"region")
+        output = second.with_suffix("")
+        self.assertEqual((output / "Decomp" / "BIOS Region.bin").read_bytes(), b"another region")
+        self.assertIn(str(output), window.hero_path.text())
+
+    def test_failed_or_partial_decomposition_does_not_enable_button(self):
+        window, session = self.begin_run()
+        source = self.backup()
+        mapped = self.result_tree(session, source)
+        session.feed(f"Loading {source}")
+        self.settle(session)
+        self.assertFalse(window.btn_hero_folder.isEnabled())
+        session.feed(f"Writing map file {mapped}")
+        session.feed("Error 9: Failed to decompose Image.")
+        self.settle(session)
+        self.assertFalse(source.with_suffix("").exists())
+        self.assertFalse(window.btn_hero_folder.isEnabled())
+        self.assertIn("error", window.hero_path.text().lower())
+
+    def test_fitc_quoted_path_and_done(self):
+        window, session = self.begin_run("8.1", "fitc.exe")
+        source = self.backup()
+        mapped = self.result_tree(session, source)
+        lines = [
+            f'Loading file "{source}".',
+            f'----------- Decomposing: 2:2:42 --- "{source}" -----------',
+            f'Creating map file "{mapped}".',
+            '-- done --',
+        ]
+        (session.work / 'fitc.log').write_text('\n'.join(lines) + '\n', encoding='utf-16')
+        self.settle(session)
+        self.assertTrue(window.btn_hero_folder.isEnabled())
+        self.assertTrue((source.with_suffix("") / "Decomp").is_dir())
+
+    def test_mfit_waits_for_whole_image_and_accepts_relative_map(self):
+        window, session = self.begin_run("16.1", "mfit.exe")
+        source = self.backup("My Board's BIOS.bin")
+        mapped = self.result_tree(session, source, modular=True)
+        session.feed(f"INFO     : Start decompose '{source}' image.")
+        session.feed(f"INFO     : Saving image map file: {mapped.relative_to(session.work)}")
+        session.feed("INFO     : Component decompose completed successfully")
+        self.settle(session)
+        self.assertFalse(window.btn_hero_folder.isEnabled())
+        session.feed(f"INFO     : Decompose '{source}' image completed successfully")
+        self.settle(session)
+        self.assertTrue(window.btn_hero_folder.isEnabled())
+        self.assertTrue((source.with_suffix("") / "Decompose" / mapped.name).exists())
+
+    def test_unrelated_or_relative_input_never_selects_output(self):
+        window, session = self.begin_run()
+        source = self.backup()
+        mapped = self.result_tree(session, source)
+        session.feed(f"Loading {source.name}")
+        session.feed(f"Writing map file {mapped}")
+        self.settle(session)
+        session.feed(f"Loading {source}")
+        session.feed(f"Writing map file {source.parent / mapped.name}")
+        self.settle(session)
+        self.assertFalse(window.btn_hero_folder.isEnabled())
+        self.assertFalse(source.with_suffix("").exists())
+
+    def test_two_launch_events_and_changing_selection(self):
+        self.package("B FIT v12.0")
+        window, old = self.begin_run()
+        window.btn_hero_launch.click()
+        new = self.watch.call_args.args[0]
+        self.assertNotEqual(old.work, new.work)
+        folder = self.root / "output"
+        folder.mkdir()
+        old.notify("Old launch", folder)
+        self.assertFalse(window.btn_hero_folder.isEnabled())
+        window.table.selectRow(1)
+        new.notify("Saved", folder)
+        self.assertFalse(window.btn_hero_folder.isEnabled())
+        window.table.selectRow(0)
+        self.assertTrue(window.btn_hero_folder.isEnabled())
+        self.assertIn(str(folder), window.hero_path.text())
 
     def test_no_tool_and_rescan_after_removal(self):
         window = self.picker()
