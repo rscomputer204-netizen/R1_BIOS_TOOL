@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.116",
+    "version": "R1.1.0.117",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 lenovo_dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated merge_dialog.py (def MergeDialog()).\n\u2022 push_to_github: Added smart change detector and automated release description generator.\n\u2022 Updated push_pillow_test.py (def PillowPackagingTests()).",
-    "date": "2026-12-29 16:46:43"
+    "changelog": "\u2022 Added new module: R1-Terminal-Format-Check.png",
+    "date": "2026-12-29 20:26:58"
 }
