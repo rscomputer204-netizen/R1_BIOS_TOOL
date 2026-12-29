@@ -3717,190 +3717,354 @@ def smart_find_and_extract_ec(target_data: bytes, official_data: bytes):
     log.append("[ERROR] Could not automatically locate EC block!")
     return None, None, "Failed", log
 
+def _ec_icon(symbol, color, size=18):
+    paths = {
+        'chip': 'M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3 M9 19v3m6-3v3 M2 9h3m-3 6h3 M19 9h3m-3 6h3',
+        'bios': 'M5 4a2 2 0 0 1 2-2h7l5 5v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2z M14 2v6h5 M9 12h6 M9 16h4',
+        'find': 'M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0 M15 15l6 6',
+        'save': 'M12 3v12 M7 10l5 5 5-5 M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
+        'hex': 'M8 6l-6 6 6 6 M16 6l6 6-6 6 M14 3l-4 18',
+        'up': 'M6 15l6-6 6 6',
+        'down': 'M6 9l6 6 6-6',
+    }
+    edge = size * 2
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{edge}" height="{edge}" viewBox="0 0 24 24">'
+           f'<path d="{paths[symbol]}" fill="none" stroke="{color}" stroke-width="1.7" '
+           'stroke-linejoin="round" stroke-linecap="round"/></svg>')
+    pixmap = QPixmap()
+    pixmap.loadFromData(svg.encode(), 'SVG')
+    pixmap.setDevicePixelRatio(2)
+    return QIcon(pixmap)
+
+
+def _ec_size(size):
+    for unit, scale in (('GiB', 1 << 30), ('MiB', 1 << 20), ('KiB', 1 << 10)):
+        if size >= scale:
+            return f'{size / scale:,.2f}'.rstrip('0').rstrip('.') + ' ' + unit
+    return f'{size:,} B'
+
+
+class _ECFileCard(QPushButton):
+    """A keyboard-accessible file picker, local drop target and selection summary."""
+    changed = Signal()
+
+    def __init__(self, title, hint, symbol, accent):
+        super().__init__()
+        self.file_path = ''
+        self._title = title
+        self._hint = hint
+        self.setObjectName('ecFile')
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAutoDefault(False)
+        self.setAcceptDrops(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setMinimumHeight(140)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(6)
+        layout.setContentsMargins(12, 14, 12, 14)
+        layout.addStretch()
+        self.glyph = QLabel()
+        self.glyph.setPixmap(_ec_icon(symbol, accent, 26).pixmap(26, 26))
+        self.heading = QLabel(title)
+        self.heading.setObjectName('ecRole')
+        self.label = QLabel()
+        self.label.setObjectName('ecName')
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.caption = QLabel()
+        self.caption.setObjectName('ecCaption')
+        for item in (self.glyph, self.heading, self.label, self.caption):
+            item.setTextFormat(Qt.TextFormat.PlainText)
+            item.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            item.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            layout.addWidget(item)
+        layout.addStretch()
+        self.clicked.connect(self.browse)
+        self.set_file('')
+
+    def _style(self, dragging=False):
+        self.setProperty('dragging', dragging)
+        self.setProperty('loaded', bool(self.file_path))
+        for item in (self, self.heading):
+            item.style().unpolish(item)
+            item.style().polish(item)
+            item.update()
+
+    def _fit_name(self):
+        name = os.path.basename(self.file_path)
+        self.label.setText(self.label.fontMetrics().elidedText(
+            name, Qt.TextElideMode.ElideMiddle, max(1, self.width() - 34)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_name()
+
+    def set_file(self, path):
+        self.file_path = os.fspath(path) if path else ''
+        self._style()
+        self.glyph.setVisible(not self.file_path)
+        self.label.setVisible(bool(self.file_path))
+        self._fit_name()
+        if self.file_path:
+            try:
+                caption = _ec_size(os.path.getsize(self.file_path))
+            except OSError:
+                caption = 'File unavailable'
+        else:
+            caption = 'Drop or browse'
+        self.caption.setText(caption)
+        self.setAccessibleName(f'{self._title}: {self.file_path or self._hint}')
+        self.setToolTip(self.file_path or self._hint)
+        self.changed.emit()
+
+    def browse(self):
+        folder = os.path.dirname(self.file_path) if self.file_path else ''
+        path, _ = QFileDialog.getOpenFileName(self, 'Select ' + self._title, folder, 'All files (*)')
+        if path:
+            self.set_file(path)
+
+    @staticmethod
+    def _drop_path(event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile():
+            path = urls[0].toLocalFile()
+            if os.path.isfile(path):
+                return path
+        return None
+
+    def dragEnterEvent(self, event):
+        if self._drop_path(event):
+            self._style(True)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._style()
+
+    def dropEvent(self, event):
+        self._style()
+        path = self._drop_path(event)
+        if path:
+            self.set_file(path)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
 class SmartECFinderDialog(QDialog):
+    _STYLE = """
+        QDialog#ecFinder { background: #0c121b; }
+        QDialog#ecFinder QWidget { font-family: 'Segoe UI'; font-size: 12px; }
+        QDialog#ecFinder QLabel { border: none; background: transparent; color: #a5b9ce; }
+        QDialog#ecFinder QLabel#ecTitle { color: #f0f7fd; font-size: 21px; font-weight: bold; }
+        QDialog#ecFinder QLabel#ecRole, QDialog#ecFinder QLabel#ecName {
+            color: #e8f2ff; font-size: 14px; font-weight: bold;
+        }
+        QDialog#ecFinder QLabel#ecCaption { font-size: 12px; color: #9fb6cf; }
+        QDialog#ecFinder QPushButton {
+            margin: 0; padding: 5px 14px; text-align: center; border: 1px solid #30445b;
+            border-radius: 7px; background: #182435; color: #d9e6f3; font-weight: 600;
+        }
+        QDialog#ecFinder QPushButton:hover, QDialog#ecFinder QPushButton:focus {
+            background: #203349; border-color: #528da0;
+        }
+        QDialog#ecFinder QPushButton#ecFile {
+            padding: 0; border: 1px dashed #405b75; border-radius: 12px; background: #101a27;
+        }
+        QDialog#ecFinder QPushButton#ecFile[loaded="true"] {
+            background: #112430; border: 1px solid #2a5265;
+        }
+        QDialog#ecFinder QPushButton#ecFile[loaded="true"] QLabel#ecRole {
+            color: #77d8e6; font-size: 12px;
+        }
+        QDialog#ecFinder QPushButton#ecFile:focus, QDialog#ecFinder QPushButton#ecFile:hover,
+        QDialog#ecFinder QPushButton#ecFile[dragging="true"] {
+            background: #132d40; border: 1px solid #54d8ff;
+        }
+        QDialog#ecFinder QPushButton#ecAction {
+            color: #05242c; background: #62e2d5; border: 1px solid #82efdf; font-size: 13px; font-weight: bold;
+        }
+        QDialog#ecFinder QPushButton#ecAction:hover { background: #8df0e2; }
+        QDialog#ecFinder QPushButton#ecAction:pressed { background: #3fc7b9; }
+        QDialog#ecFinder QPushButton#ecAction:disabled {
+            background: #192b3c; color: #91a7ba; border-color: #263d52;
+        }
+        QDialog#ecFinder QPushButton#ecDetails {
+            color: #79d5e5; padding: 4px 7px; background: transparent; border-color: transparent;
+        }
+        QDialog#ecFinder QPushButton#ecDetails:hover, QDialog#ecFinder QPushButton#ecDetails:focus {
+            background: #142938; border-color: #2b5366;
+        }
+        QDialog#ecFinder QLabel#ecResult { color: #76e2cf; font-weight: 600; }
+        QDialog#ecFinder QLabel#ecResult[warning="true"] { color: #ffc080; }
+        QDialog#ecFinder QTextBrowser#ecLog {
+            background: #0d1824; color: #bed2e6; font-family: 'Consolas'; font-size: 12px;
+            border: 1px solid #293e53; border-radius: 8px; padding: 8px;
+        }
+    """
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QPushButton, QLabel, 
-                                     QMessageBox, QTextBrowser, QFileDialog)
-        self.setWindowTitle("2 EC FINDER - SMART CARVER")
-        self.setFixedSize(660, 640)
         self.parent_tool = parent
-        self.carved_bytes = None
-        self.suggested_name = "CARVED_EC_CLEAN.bin"
-        self.last_saved_path = None
-        
+        self.setObjectName('ecFinder')
+        self.setWindowTitle('EC Finder — R1 BIOS Tool')
+        self.setStyleSheet(self._STYLE)
+        self.setMinimumWidth(510)
         layout = QVBoxLayout(self)
-        layout.setSpacing(8)
-        
-        # Title Banner
-        lbl_title = QLabel("2 EC FINDER  —  SMART CARVER")
-        lbl_title.setStyleSheet("color: #00f3ff; font-weight: 900; font-size: 15px; letter-spacing: 1px;")
-        layout.addWidget(lbl_title)
-        
-        lbl_sub = QLabel("Intelligently detect, align, and carve clean EC/BIOS region from Official update binaries.")
-        lbl_sub.setStyleSheet("color: #888; font-size: 11px; margin-bottom: 4px;")
-        layout.addWidget(lbl_sub)
-        
-        # 1. Target Drop Zone
-        lbl_target = QLabel("1. TARGET FILE  (Old / Corrupt EC Dump to Match):")
-        lbl_target.setStyleSheet("color: #00ff41; font-weight: bold; font-size: 11px;")
-        layout.addWidget(lbl_target)
-        
-        self.target_drop = FileDropWidget("Drag and Drop Old / Corrupt EC Dump Here (or Click to Browse)")
-        if parent and hasattr(parent, 'current_bios_file') and parent.current_bios_file and os.path.exists(parent.current_bios_file):
-            self.target_drop.file_path = parent.current_bios_file
-            self.target_drop.label.setText(f"Loaded: {os.path.basename(parent.current_bios_file)} ({os.path.getsize(parent.current_bios_file)/(1024*1024):.2f} MB)")
-            self.target_drop.label.setStyleSheet("color: #00ff41; font-weight: bold; border: none; background: transparent;")
-        layout.addWidget(self.target_drop)
-        
-        # 2. Official Drop Zone
-        lbl_official = QLabel("2. OFFICIAL FILE  (Official Update Binary / Donor Payload):")
-        lbl_official.setStyleSheet("color: #00f3ff; font-weight: bold; font-size: 11px;")
-        layout.addWidget(lbl_official)
-        
-        self.official_drop = FileDropWidget("Drag and Drop Official Update / Donor BIOS Here (or Click to Browse)")
-        layout.addWidget(self.official_drop)
-        
-        # Action Button
-        self.btn_carve = QPushButton("SEARCH AND CARVE CLEAN EC")
-        self.btn_carve.setMinimumHeight(42)
-        self.btn_carve.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_carve.setStyleSheet("""
-            QPushButton {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #8fe3ea, stop:0.4 #3598a6, stop:1 #247d8a);
-                color: #0d171c;
-                font-weight: 800;
-                font-size: 13px;
-                border: 1px solid #0ef6fd;
-                border-radius: 6px;
-                letter-spacing: 0.8px;
-            }
-            QPushButton:hover {
-                background: #0ef6fd;
-                color: #000000;
-            }
-        """)
-        self.btn_carve.clicked.connect(self.perform_carve)
-        layout.addWidget(self.btn_carve)
-        
-        # Log Console
+        layout.setContentsMargins(20, 16, 20, 18)
+        layout.setSpacing(15)
+        header = QHBoxLayout()
+        header.setSpacing(9)
+        mark = QLabel()
+        mark.setPixmap(_ec_icon('chip', '#6fe4da', 26).pixmap(26, 26))
+        header.addWidget(mark)
+        title = QLabel('EC Finder')
+        title.setObjectName('ecTitle')
+        header.addWidget(title)
+        header.addStretch()
+        self.btn_details = self._button('Details', self._show_details, 'ecDetails')
+        self.btn_details.setCheckable(True)
+        self.btn_details.setToolTip('Show match method, offsets and scan log')
+        header.addWidget(self.btn_details)
+        layout.addLayout(header)
+
+        files = QHBoxLayout()
+        files.setSpacing(14)
+        self.target_drop = _ECFileCard('EC dump', 'Select the original or damaged EC dump', 'chip', '#5fd7f4')
+        self.official_drop = _ECFileCard('Official BIOS', 'Select the official update binary or donor payload',
+                                        'bios', '#6fe4ce')
+        for card in (self.target_drop, self.official_drop):
+            files.addWidget(card, 1)
+            card.changed.connect(self._reset_result)
+        layout.addLayout(files)
+
+        self.result_lbl = QLabel()
+        self.result_lbl.setObjectName('ecResult')
+        self.result_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.result_lbl.setWordWrap(True)
+        layout.addWidget(self.result_lbl)
         self.txt_log = QTextBrowser()
-        self.txt_log.setMinimumHeight(140)
-        self.txt_log.setStyleSheet("""
-            QTextBrowser {
-                background-color: #0d1117;
-                color: #58a6ff;
-                font-family: Consolas, monospace;
-                font-size: 11px;
-                border: 1px solid #30363d;
-                border-radius: 4px;
-                padding: 6px;
-            }
-        """)
-        self.txt_log.setHtml("<span style='color:#666;'>Drop both files above and click 'SEARCH AND CARVE CLEAN EC'...</span>")
+        self.txt_log.setObjectName('ecLog')
+        self.txt_log.setAccessibleName('EC scan details')
+        self.txt_log.setFixedHeight(158)
+        self.txt_log.setOpenLinks(False)
         layout.addWidget(self.txt_log)
-        
-        # Output Action Buttons Bar
-        btn_bar = QHBoxLayout()
-        self.btn_save = QPushButton("SAVE CARVED EC...")
-        self.btn_save.setEnabled(False)
-        self.btn_save.setStyleSheet("""
-            QPushButton {
-                background-color: #1f6feb;
-                color: #ffffff;
-                font-weight: bold;
-                padding: 8px;
-                border-radius: 3px;
-            }
-            QPushButton:hover { background-color: #388bfd; }
-            QPushButton:disabled { background-color: #21262d; color: #484f58; }
-        """)
-        self.btn_save.clicked.connect(self.save_carved_file)
-        btn_bar.addWidget(self.btn_save)
-        
-        self.btn_hex = QPushButton("LOAD TO HEX VIEWER")
-        self.btn_hex.setEnabled(False)
-        self.btn_hex.setStyleSheet("""
-            QPushButton {
-                background-color: #238636;
-                color: #ffffff;
-                font-weight: bold;
-                padding: 8px;
-                border-radius: 3px;
-            }
-            QPushButton:hover { background-color: #2ea043; }
-            QPushButton:disabled { background-color: #21262d; color: #484f58; }
-        """)
-        self.btn_hex.clicked.connect(self.load_to_hex_viewer)
-        btn_bar.addWidget(self.btn_hex)
-        
-        layout.addLayout(btn_bar)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        self.btn_close = self._button('Close', self.reject)
+        self.btn_carve = self._button('Find EC', self.perform_carve, 'ecAction')
+        self.btn_carve.setIcon(_ec_icon('find', '#05242c'))
+        self.btn_carve.setToolTip('Search the official file and extract the matching EC block')
+        self.btn_save = self._button('Save EC…', self.save_carved_file, 'ecAction')
+        self.btn_hex = self._button('Hex Viewer', self.load_to_hex_viewer)
+        self.btn_hex.setIcon(_ec_icon('hex', '#b1d1e6'))
+        self.btn_hex.setToolTip('Open the extracted block in the R1 Hex Viewer')
+        self.btn_save.setIcon(_ec_icon('save', '#05242c'))
+        actions.addWidget(self.btn_close)
+        actions.addStretch()
+        actions.addWidget(self.btn_carve)
+        actions.addWidget(self.btn_hex)
+        actions.addWidget(self.btn_save)
+        layout.addLayout(actions)
+
+        self._reset_result()
+        current = getattr(parent, 'current_bios_file', None)
+        if current and os.path.isfile(current):
+            self.target_drop.set_file(current)
+        self.resize(586, self.sizeHint().height())
+
+    def _button(self, label, callback, name='ecControl'):
+        button = QPushButton(label)
+        button.setObjectName(name)
+        button.setAutoDefault(False)
+        button.setMinimumHeight(36)
+        if name == 'ecAction':
+            button.setMinimumWidth(115)
+        button.setIconSize(QSize(17, 17))
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(callback)
+        return button
+
+    def _show_details(self, expanded):
+        self.txt_log.setVisible(expanded)
+        self.btn_details.setIcon(_ec_icon('up' if expanded else 'down', '#79d5e5', 16))
+        self.layout().activate()
+        self.resize(self.width(), self.layout().sizeHint().height())
+
+    def _reset_result(self):
+        # Never offer Save or Hex for a result from a different input pair.
+        self.carved_bytes = None
+        self.last_saved_path = None
+        self.suggested_name = 'CARVED_EC_CLEAN.bin'
+        self.txt_log.clear()
+        self.result_lbl.clear()
+        self.result_lbl.hide()
+        self.btn_details.hide()
+        self.btn_details.setChecked(False)
+        for button in (self.btn_save, self.btn_hex):
+            button.hide()
+            button.setEnabled(False)
+        self.btn_save.setToolTip('Save the extracted EC block')
+        self.btn_carve.show()
+        self.btn_carve.setEnabled(bool(self.target_drop.file_path and self.official_drop.file_path))
+        self._show_details(False)
+
+    def _show_result(self, summary, details, *, warning=False):
+        self.result_lbl.setText(summary)
+        self.result_lbl.setProperty('warning', warning)
+        self.result_lbl.style().unpolish(self.result_lbl)
+        self.result_lbl.style().polish(self.result_lbl)
+        self.result_lbl.show()
+        self.txt_log.setPlainText('\n'.join(details))
+        self.btn_details.setVisible(bool(details))
+        if self.carved_bytes:
+            self.btn_carve.hide()
+            for button in (self.btn_save, self.btn_hex):
+                button.setEnabled(True)
+                button.show()
+        self._show_details(False)
 
     def perform_carve(self):
-        target_path = self.target_drop.file_path
-        official_path = self.official_drop.file_path
-        
-        if not target_path or not os.path.exists(target_path):
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "Missing File", "Please select or drop the Target (old dump) file first!")
+        self._reset_result()
+        target = self.target_drop.file_path
+        official = self.official_drop.file_path
+        if not target or not os.path.isfile(target):
+            self._show_result('Select the EC dump.', [], warning=True)
             return
-        if not official_path or not os.path.exists(official_path):
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "Missing File", "Please select or drop the Official (update payload) file first!")
+        if not official or not os.path.isfile(official):
+            self._show_result('Select the official BIOS.', [], warning=True)
             return
-            
         try:
-            with open(target_path, "rb") as f:
-                target_data = f.read()
-            with open(official_path, "rb") as f:
-                official_data = f.read()
-                
+            target_data = Path(target).read_bytes()
+            official_data = Path(official).read_bytes()
+            if not target_data or not official_data:
+                self._show_result('One file is empty. Choose a different file.', [], warning=True)
+                return
             start, end, method, logs = smart_find_and_extract_ec(target_data, official_data)
-            
-            html = "<div style='line-height: 1.4;'>"
-            for line in logs:
-                if "[SUCCESS]" in line:
-                    html += f"<span style='color: #00ff41; font-weight: bold;'>{line}</span><br>"
-                elif "[ERROR]" in line:
-                    html += f"<span style='color: #ff3131; font-weight: bold;'>{line}</span><br>"
-                elif "[INFO]" in line:
-                    html += f"<span style='color: #8b949e;'>{line}</span><br>"
-                else:
-                    html += f"<span style='color: #c9d1d9;'>{line}</span><br>"
-                    
-            if start is not None and end is not None:
-                self.carved_bytes = official_data[start:end]
-                carved_size = len(self.carved_bytes)
-                
-                html += "<br><span style='color: #00f3ff; font-weight: bold;'>═══════════════════════════════════════════</span><br>"
-                html += f"<span style='color: #00f3ff; font-weight: bold;'>CARVE SUCCESSFUL</span><br>"
-                html += f"<b>Start Offset:</b> 0x{start:08X} ({start:,})<br>"
-                html += f"<b>End Offset:</b>   0x{end:08X} ({end:,})<br>"
-                html += f"<b>Carved Size:</b>  {carved_size:,} bytes ({carved_size/(1024*1024):.2f} MB)<br>"
-                html += f"<b>Method:</b>       {method}<br>"
-                html += "<span style='color: #00f3ff; font-weight: bold;'>═══════════════════════════════════════════</span><br>"
-                
-                base_off = os.path.splitext(os.path.basename(official_path))[0]
-                self.suggested_name = f"{base_off}_CLEAN_EC.bin"
-                
-                self.btn_save.setEnabled(True)
-                self.btn_hex.setEnabled(True)
-                
-                if self.parent_tool and hasattr(self.parent_tool, "log_to_terminal"):
-                    self.parent_tool.log_to_terminal(f"[SUCCESS] 2 EC Finder: Carved {carved_size:,} bytes from offset 0x{start:X} via {method} ✅")
-            else:
-                html += "<br><span style='color: #ff3131; font-weight: bold;'>[FAILED] MATCH FAILED: Could not identify exact EC boundaries.</span>"
-                self.btn_save.setEnabled(False)
-                self.btn_hex.setEnabled(False)
-                if self.parent_tool and hasattr(self.parent_tool, "log_to_terminal"):
-                    self.parent_tool.log_to_terminal(f"[ERROR] 2 EC Finder: Failed to locate EC block in official file.")
-                    
-            html += "</div>"
-            self.txt_log.setHtml(html)
-            
-        except Exception as e:
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "Error", f"An error occurred during extraction: {e}")
+            if start is None or end is None:
+                summary = ('EC dump is larger than the official BIOS.' if method == 'Size Error'
+                           else 'No matching EC block found.')
+                self._show_result(summary, logs, warning=True)
+                if hasattr(self.parent_tool, 'log_to_terminal'):
+                    self.parent_tool.log_to_terminal('[ERROR] EC Finder: ' + summary)
+                return
+            self.carved_bytes = official_data[start:end]
+            self.suggested_name = f'{Path(official).stem}_CLEAN_EC.bin'
+            size = len(self.carved_bytes)
+            estimated = method.startswith('Vendor Header Offset')
+            summary = (f'Offset estimate  ·  {_ec_size(size)}  ·  Verify before use' if estimated else
+                       f'EC match  ·  {_ec_size(size)}  ·  0x{start:08X}')
+            details = [f'Method: {method}', f'Range: 0x{start:08X} to 0x{end:08X} (exclusive)',
+                       f'Size: {size:,} bytes', '', *logs]
+            self._show_result(summary, details, warning=estimated)
+            if hasattr(self.parent_tool, 'log_to_terminal'):
+                level = 'WARNING' if estimated else 'SUCCESS'
+                self.parent_tool.log_to_terminal(
+                    f'[{level}] EC Finder: {size:,} bytes at 0x{start:X} via {method}')
+        except Exception as error:
+            self._reset_result()
+            self._show_result('EC search failed.', [str(error)], warning=True)
 
     def save_carved_file(self):
         from PySide6.QtWidgets import QFileDialog, QMessageBox
@@ -3921,7 +4085,9 @@ class SmartECFinderDialog(QDialog):
                 with open(file_path, "wb") as f:
                     f.write(self.carved_bytes)
                 self.last_saved_path = file_path
-                QMessageBox.information(self, "Saved", f"Clean EC firmware saved successfully to:\n{file_path}")
+                self.btn_save.setToolTip(f'Saved to {file_path}')
+                if not self.result_lbl.text().startswith('Saved  ·  '):
+                    self.result_lbl.setText('Saved  ·  ' + self.result_lbl.text())
                 if self.parent_tool and hasattr(self.parent_tool, "log_to_terminal"):
                     self.parent_tool.log_to_terminal(f"[SUCCESS] Carved EC saved to: {file_path} ✅")
             except Exception as e:
