@@ -3889,14 +3889,16 @@ class SmartECFinderDialog(QDialog):
         QDialog#ecFinder QPushButton#ecAction:disabled {
             background: #192b3c; color: #91a7ba; border-color: #263d52;
         }
-        QDialog#ecFinder QPushButton#ecDetails {
-            color: #79d5e5; padding: 4px 7px; background: transparent; border-color: transparent;
+        QDialog#ecFinder QPushButton#ecControl:disabled {
+            color: #8599ae; background: #14202e; border-color: #27394c;
         }
-        QDialog#ecFinder QPushButton#ecDetails:hover, QDialog#ecFinder QPushButton#ecDetails:focus {
-            background: #142938; border-color: #2b5366;
+        QDialog#ecFinder QLabel#ecLogTitle { color: #dae6f2; font-size: 13px; font-weight: 600; }
+        QDialog#ecFinder QLabel#ecResult {
+            color: #b4cce0; background: #172739; padding: 4px 10px; border-radius: 6px; font-weight: 600;
         }
-        QDialog#ecFinder QLabel#ecResult { color: #76e2cf; font-weight: 600; }
-        QDialog#ecFinder QLabel#ecResult[warning="true"] { color: #ffc080; }
+        QDialog#ecFinder QLabel#ecResult[tone="ok"] { color: #80f0d9; background: #133733; }
+        QDialog#ecFinder QLabel#ecResult[tone="warning"] { color: #ffd099; background: #3b2d20; }
+        QDialog#ecFinder QLabel#ecResult[tone="error"] { color: #ffada7; background: #3b222b; }
         QDialog#ecFinder QTextBrowser#ecLog {
             background: #0d1824; color: #bed2e6; font-family: 'Consolas'; font-size: 12px;
             border: 1px solid #293e53; border-radius: 8px; padding: 8px;
@@ -3912,7 +3914,7 @@ class SmartECFinderDialog(QDialog):
         self.setMinimumWidth(510)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 18)
-        layout.setSpacing(15)
+        layout.setSpacing(12)
         header = QHBoxLayout()
         header.setSpacing(9)
         mark = QLabel()
@@ -3922,10 +3924,10 @@ class SmartECFinderDialog(QDialog):
         title.setObjectName('ecTitle')
         header.addWidget(title)
         header.addStretch()
-        self.btn_details = self._button('Details', self._show_details, 'ecDetails')
-        self.btn_details.setCheckable(True)
-        self.btn_details.setToolTip('Show match method, offsets and scan log')
-        header.addWidget(self.btn_details)
+        self.result_lbl = QLabel()
+        self.result_lbl.setObjectName('ecResult')
+        self.result_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(self.result_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(header)
 
         files = QHBoxLayout()
@@ -3938,24 +3940,29 @@ class SmartECFinderDialog(QDialog):
             card.changed.connect(self._reset_result)
         layout.addLayout(files)
 
-        self.result_lbl = QLabel()
-        self.result_lbl.setObjectName('ecResult')
-        self.result_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        self.result_lbl.setWordWrap(True)
-        layout.addWidget(self.result_lbl)
+        log_header = QHBoxLayout()
+        log_title = QLabel('Terminal log')
+        log_title.setObjectName('ecLogTitle')
+        log_header.addWidget(log_title)
+        log_header.addStretch()
+        self.btn_carve = self._button('Find EC', self.perform_carve, 'ecAction')
+        self.btn_carve.setIcon(_ec_icon('find', '#05242c'))
+        self.btn_carve.setToolTip('Search the official file and extract the matching EC block')
+        log_header.addWidget(self.btn_carve)
+        layout.addLayout(log_header)
+
         self.txt_log = QTextBrowser()
         self.txt_log.setObjectName('ecLog')
-        self.txt_log.setAccessibleName('EC scan details')
-        self.txt_log.setFixedHeight(158)
+        self.txt_log.setAccessibleName('EC Finder terminal log')
+        self.txt_log.setReadOnly(True)
+        self.txt_log.setMinimumHeight(128)
         self.txt_log.setOpenLinks(False)
-        layout.addWidget(self.txt_log)
+        self.txt_log.setOpenExternalLinks(False)
+        layout.addWidget(self.txt_log, 1)
 
         actions = QHBoxLayout()
         actions.setSpacing(10)
         self.btn_close = self._button('Close', self.reject)
-        self.btn_carve = self._button('Find EC', self.perform_carve, 'ecAction')
-        self.btn_carve.setIcon(_ec_icon('find', '#05242c'))
-        self.btn_carve.setToolTip('Search the official file and extract the matching EC block')
         self.btn_save = self._button('Save EC…', self.save_carved_file, 'ecAction')
         self.btn_hex = self._button('Hex Viewer', self.load_to_hex_viewer)
         self.btn_hex.setIcon(_ec_icon('hex', '#b1d1e6'))
@@ -3963,7 +3970,6 @@ class SmartECFinderDialog(QDialog):
         self.btn_save.setIcon(_ec_icon('save', '#05242c'))
         actions.addWidget(self.btn_close)
         actions.addStretch()
-        actions.addWidget(self.btn_carve)
         actions.addWidget(self.btn_hex)
         actions.addWidget(self.btn_save)
         layout.addLayout(actions)
@@ -3972,7 +3978,8 @@ class SmartECFinderDialog(QDialog):
         current = getattr(parent, 'current_bios_file', None)
         if current and os.path.isfile(current):
             self.target_drop.set_file(current)
-        self.resize(586, self.sizeHint().height())
+        screen = self.screen().availableGeometry()
+        self.resize(min(620, screen.width() - 24), min(506, screen.height() - 54))
 
     def _button(self, label, callback, name='ecControl'):
         button = QPushButton(label)
@@ -3986,44 +3993,61 @@ class SmartECFinderDialog(QDialog):
         button.clicked.connect(callback)
         return button
 
-    def _show_details(self, expanded):
-        self.txt_log.setVisible(expanded)
-        self.btn_details.setIcon(_ec_icon('up' if expanded else 'down', '#79d5e5', 16))
-        self.layout().activate()
-        self.resize(self.width(), self.layout().sizeHint().height())
+    def _status(self, text, tone='idle'):
+        self.result_lbl.setText(text)
+        self.result_lbl.setProperty('tone', tone)
+        self.result_lbl.style().unpolish(self.result_lbl)
+        self.result_lbl.style().polish(self.result_lbl)
+
+    def _log(self, message, tone='normal'):
+        # Insert plain text, never render file names or errors as HTML.
+        from PySide6.QtGui import QTextCharFormat, QTextCursor
+        colors = {'ok': '#75e7c9', 'warning': '#ffd098', 'error': '#ffada7', 'info': '#94b5d2'}
+        cursor = self.txt_log.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not self.txt_log.document().isEmpty():
+            cursor.insertBlock()
+        style = QTextCharFormat()
+        style.setForeground(QColor(colors.get(tone, '#d3e1ee')))
+        cursor.insertText(message, style)
+        self.txt_log.setTextCursor(cursor)
+        self.txt_log.ensureCursorVisible()
 
     def _reset_result(self):
-        # Never offer Save or Hex for a result from a different input pair.
+        # Changing either input invalidates the result, log and previous save path.
         self.carved_bytes = None
         self.last_saved_path = None
         self.suggested_name = 'CARVED_EC_CLEAN.bin'
-        self.txt_log.clear()
-        self.result_lbl.clear()
-        self.result_lbl.hide()
-        self.btn_details.hide()
-        self.btn_details.setChecked(False)
-        for button in (self.btn_save, self.btn_hex):
-            button.hide()
-            button.setEnabled(False)
+        self.btn_save.setEnabled(False)
+        self.btn_hex.setEnabled(False)
         self.btn_save.setToolTip('Save the extracted EC block')
-        self.btn_carve.show()
-        self.btn_carve.setEnabled(bool(self.target_drop.file_path and self.official_drop.file_path))
-        self._show_details(False)
+        self.txt_log.clear()
+        ready = bool(self.target_drop.file_path and self.official_drop.file_path)
+        self.btn_carve.setEnabled(ready)
+        self._status('Ready' if ready else 'Waiting for files')
+        for label, card in (('EC dump', self.target_drop), ('Official BIOS', self.official_drop)):
+            if card.file_path:
+                self._log(f'{label}: {Path(card.file_path).name}', 'info')
+        if not self.target_drop.file_path and not self.official_drop.file_path:
+            self._log('Select an EC dump and an official BIOS.', 'info')
 
     def _show_result(self, summary, details, *, warning=False):
-        self.result_lbl.setText(summary)
-        self.result_lbl.setProperty('warning', warning)
-        self.result_lbl.style().unpolish(self.result_lbl)
-        self.result_lbl.style().polish(self.result_lbl)
-        self.result_lbl.show()
-        self.txt_log.setPlainText('\n'.join(details))
-        self.btn_details.setVisible(bool(details))
-        if self.carved_bytes:
-            self.btn_carve.hide()
-            for button in (self.btn_save, self.btn_hex):
-                button.setEnabled(True)
-                button.show()
-        self._show_details(False)
+        usable = bool(self.carved_bytes)
+        self.btn_save.setEnabled(usable)
+        self.btn_hex.setEnabled(usable)
+        self.txt_log.clear()
+        for line in details:
+            tone = 'info' if line.startswith('[INFO]') else 'normal'
+            self._log(line, tone)
+        if not usable:
+            self._status('No match' if summary.startswith('No matching') else 'Check files', 'error')
+            self._log('[ERROR] ' + summary, 'error')
+        elif warning:
+            self._status('Unverified', 'warning')
+            self._log('[WARNING] ' + summary, 'warning')
+        else:
+            self._status('EC found', 'ok')
+            self._log('[FOUND] ' + summary, 'ok')
 
     def perform_carve(self):
         self._reset_result()
@@ -4053,10 +4077,11 @@ class SmartECFinderDialog(QDialog):
             self.suggested_name = f'{Path(official).stem}_CLEAN_EC.bin'
             size = len(self.carved_bytes)
             estimated = method.startswith('Vendor Header Offset')
-            summary = (f'Offset estimate  ·  {_ec_size(size)}  ·  Verify before use' if estimated else
-                       f'EC match  ·  {_ec_size(size)}  ·  0x{start:08X}')
-            details = [f'Method: {method}', f'Range: 0x{start:08X} to 0x{end:08X} (exclusive)',
-                       f'Size: {size:,} bytes', '', *logs]
+            summary = (f'Offset estimate only. Verify before use.  /  {_ec_size(size)}' if estimated else
+                       f'EC block  /  {_ec_size(size)} at 0x{start:08X}')
+            details = [*logs, '', f'Method       {method}',
+                       f'Start        0x{start:08X}', f'End          0x{end:08X} (exclusive)',
+                       f'Size         {size:,} bytes']
             self._show_result(summary, details, warning=estimated)
             if hasattr(self.parent_tool, 'log_to_terminal'):
                 level = 'WARNING' if estimated else 'SUCCESS'
@@ -4086,11 +4111,11 @@ class SmartECFinderDialog(QDialog):
                     f.write(self.carved_bytes)
                 self.last_saved_path = file_path
                 self.btn_save.setToolTip(f'Saved to {file_path}')
-                if not self.result_lbl.text().startswith('Saved  ·  '):
-                    self.result_lbl.setText('Saved  ·  ' + self.result_lbl.text())
+                self._log(f'[SAVED] {file_path}', 'ok')
                 if self.parent_tool and hasattr(self.parent_tool, "log_to_terminal"):
                     self.parent_tool.log_to_terminal(f"[SUCCESS] Carved EC saved to: {file_path} ✅")
             except Exception as e:
+                self._log(f'[ERROR] Save failed: {e}', 'error')
                 QMessageBox.critical(self, "Save Error", f"Failed to write file: {e}")
 
     def load_to_hex_viewer(self):
