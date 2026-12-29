@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.112",
+    "version": "R1.1.0.113",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 extractor_dialog.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated hp_bios_dialog.py (def _discard_results()).\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated merge_dialog.py (def _symbol() [NEW]).\n\u2022 Updated hp_bios_cache_test.py (def LibraryChecks()).",
-    "date": "2026-12-29 13:42:44"
+    "changelog": "\u2022 Added new module: R1-FITC-Picker-Clean.png",
+    "date": "2026-12-29 14:17:55"
 }
