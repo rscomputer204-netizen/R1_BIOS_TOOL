@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.110",
+    "version": "R1.1.0.111",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "FITC Picker: drop a local BIOS backup into FIT, FITC or MFIT. Keep R1 open until the copy finishes.\nWhen the tool log confirms the source and completed output, R1 saves a separate folder beside the backup without overwriting existing folders.\nDecompile Location shows the saved path. Open Decompile Folder opens the result instead of the tool installation folder.",
-    "date": "2026-12-26 19:35:24"
+    "changelog": "\u2022 dmi_extractor.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 extractor_dialog.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated hp_bios_dialog.py (def _discard_results()).\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated merge_dialog.py (def _symbol() [NEW]).\n\u2022 Updated hp_bios_cache_test.py (def LibraryChecks()).",
+    "date": "2026-12-29 13:41:53"
 }

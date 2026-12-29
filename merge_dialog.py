@@ -1,575 +1,684 @@
-"""
-merge_dialog.py - Compact BIOS Firmware Merge Tool
-Allows selecting two firmware/binary files by clicking or drag-and-drop,
-and merging them into a single output file with automatic Save As prompt.
-Clean, modern, and compact interface with zero emojis.
-"""
-
+"""R1 firmware merge and XML-guided splitter. No flash or in-place writes."""
+from functools import partial
 import os
-import threading
+from pathlib import Path
+from threading import Event
+
+from PySide6.QtCore import QSize, QThread, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
-    QLabel, QFileDialog, QFrame, QMessageBox,
-    QProgressBar, QComboBox, QSizePolicy
+    QButtonGroup, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
+    QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
-from PySide6.QtCore import Qt, Signal, QObject
+
+import firmware_merge as firmware
 
 
-# -----------------------------------------------------------------
-#  Worker signal bridge (thread-safe UI updates)
-# -----------------------------------------------------------------
-class _WorkerBridge(QObject):
-    ready    = Signal(object)  # merged bytes object wrapper
-    failed   = Signal(str)     # error message
-    progress = Signal(int)     # 0-100
+_STYLE = '''
+QDialog#MergeTool { background: #0c121b; color: #edf4fc; }
+QDialog#MergeTool QWidget { font-family: 'Segoe UI'; font-size: 12px; }
+QDialog#MergeTool QLabel { color: #adc1d5; border: none; background: transparent; }
+QDialog#MergeTool QLabel#size { color: #b9cbe0; font-weight: bold; }
+QDialog#MergeTool QLabel#mapName { color: #e0edf7; }
+QDialog#MergeTool QLabel#numeric { font-family: 'Consolas'; color: #c0d7e9; }
+QDialog#MergeTool QLabel#primary { color: #54d8ff; font-weight: bold; }
+QDialog#MergeTool QLabel#secondary { color: #74e6c5; font-weight: bold; }
+QDialog#MergeTool QLabel#column { font-weight: bold; color: #94aac3; font-size: 10px; letter-spacing: 1px; }
+QFrame#map { background: #121d2b; border: 1px solid #25384b; border-radius: 9px; }
+QDialog#MergeTool QPushButton, QDialog#MergeTool QComboBox {
+    color: #d4e0ed; background: #172333; border: 1px solid #304359;
+    border-radius: 7px; padding: 5px 14px; font-weight: bold;
+}
+QDialog#MergeTool QPushButton:hover, QDialog#MergeTool QComboBox:hover { background: #20354c; border-color: #52718d; }
+QDialog#MergeTool QPushButton:focus, QDialog#MergeTool QComboBox:focus { border-color: #65ded2; }
+QDialog#MergeTool QPushButton:disabled, QDialog#MergeTool QComboBox:disabled { color: #8296aa; background: #142031; border-color: #23354a; }
+QFrame#modeBar { background: #111c29; border: 1px solid #283b50; border-radius: 9px; }
+QDialog#MergeTool QPushButton#mode { background: transparent; border: 1px solid transparent; color: #a7bacf; padding: 2px 14px; font-size: 13px; }
+QDialog#MergeTool QPushButton#mode:hover { background: #1b2c3f; color: #e7f2ff; }
+QDialog#MergeTool QPushButton#mode:checked { color: #74e9ee; background: #123440; border-color: #225a69; }
+QDialog#MergeTool QPushButton#mode:focus { border-color: #529caa; }
+QDialog#MergeTool QPushButton#action { background: #55deef; color: #041d29; border: 1px solid #80eaf5; font-size: 13px; }
+QDialog#MergeTool QPushButton#action:hover { background: #87ecfa; }
+QDialog#MergeTool QPushButton#action:pressed { background: #39b8d2; }
+QDialog#MergeTool QPushButton#action:disabled { background: #192b3c; color: #899eb3; border-color: #243c52; }
+QDialog#MergeTool QPushButton#details { background: transparent; border: 1px solid transparent; color: #7ed9ee; padding: 4px 6px; }
+QDialog#MergeTool QPushButton#details:hover, QDialog#MergeTool QPushButton#details:focus { background: #142535; border-color: #2f526c; }
+QDialog#MergeTool QComboBox { font-weight: normal; padding: 4px 10px; }
+QComboBox QAbstractItemView { color: #e6f0ff; background: #182536; selection-background-color: #195862; }
+QDialog#MergeTool QPushButton#zone {
+    background: #101a27; border: 1px dashed #405b75; border-radius: 12px; padding: 0;
+}
+QDialog#MergeTool QPushButton#zone[loaded="true"] { background: #10232f; border: 1px solid #285062; }
+QDialog#MergeTool QPushButton#zone:hover, QDialog#MergeTool QPushButton#zone:focus,
+QDialog#MergeTool QPushButton#zone[drag="true"] { background: #132d40; border: 1px solid #54d8ff; }
+QDialog#MergeTool QLabel#zoneTitle { color: #e9f1fc; font-weight: bold; font-size: 14px; }
+QDialog#MergeTool QPushButton#zone[loaded="true"] QLabel#zoneTitle { color: #76d7e8; font-size: 12px; }
+QDialog#MergeTool QLabel#zoneValue { color: #f1f7fe; font-weight: bold; font-size: 14px; }
+QDialog#MergeTool QLabel#zoneHint { color: #9fb6ce; font-size: 12px; }
+QProgressBar { border: none; border-radius: 3px; background: #243447; }
+QProgressBar::chunk { background: #49dae9; border-radius: 3px; }
+'''
 
 
-class _BytesHolder:
-    """Simple wrapper to pass bytes through a Signal(object)."""
-    def __init__(self, data: bytes):
-        self.data = data
+# Inline strokes keep the compact controls independent of external assets and icon fonts.
+_SYMBOLS = {
+    'merge': 'M3 5h3c5 0 5 7 10 7h5 M3 19h3c5 0 5-7 10-7 M17 8l4 4-4 4',
+    'split': 'M3 12h4c5 0 5-7 10-7h4 M7 12c5 0 5 7 10 7h4 M18 2l3 3-3 3 M18 16l3 3-3 3',
+    'file': 'M5 4a2 2 0 0 1 2-2h7l5 5v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2Z M14 2v6h5 M9 14h6 M12 11v6',
+    'xml': 'M5 4a2 2 0 0 1 2-2h7l5 5v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2Z M14 2v6h5 M10 11.5l-2.5 3 2.5 3 M14 11.5l2.5 3-2.5 3',
+    'down': 'M6 9l6 6 6-6',
+    'up': 'M6 15l6-6 6 6',
+}
 
 
-# -----------------------------------------------------------------
-#  Interactive Clickable Drop Zone Widget
-# -----------------------------------------------------------------
-class _DropZone(QFrame):
-    """Clickable and drag-and-drop file selection box."""
+def _symbol(key, size, color='#60d9ed'):
+    edge = size * 2
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{edge}" height="{edge}" viewBox="0 0 24 24">'
+           f'<path d="{_SYMBOLS[key]}" fill="none" stroke="{color}" stroke-width="1.7" '
+           'stroke-linejoin="round" stroke-linecap="round"/></svg>')
+    pixmap = QPixmap()
+    pixmap.loadFromData(svg.encode(), 'SVG')
+    pixmap.setDevicePixelRatio(2)
+    return pixmap
 
-    file_dropped = Signal(str)
-    clicked = Signal()
 
-    IDLE_STYLE = """
-        QFrame {
-            background-color: #0c1017;
-            border: 1.5px dashed #1e293b;
-            border-radius: 10px;
-            min-height: 105px;
-        }
-        QFrame:hover {
-            background-color: #101722;
-            border: 1.5px dashed #38bdf8;
-        }
-    """
-    HOVER_STYLE = """
-        QFrame {
-            background-color: #0f1c2e;
-            border: 2px dashed #00f3ff;
-            border-radius: 10px;
-            min-height: 105px;
-        }
-    """
-    LOADED_STYLE = """
-        QFrame {
-            background-color: #0b1724;
-            border: 1.5px solid #0284c7;
-            border-radius: 10px;
-            min-height: 105px;
-        }
-        QFrame:hover {
-            background-color: #0d1e30;
-            border: 1.5px solid #38bdf8;
-        }
-    """
+_BINARY_FILTER = ('Firmware files (*.bin *.rom *.cap *.fd *.img *.ec *.spi *.bio *.bios *.wph *.dump *.dat *.hex);;'
+                  'All files (*)')
 
-    def __init__(self, label: str, parent=None):
-        super().__init__(parent)
+
+def _label(text, name='', align=Qt.AlignmentFlag.AlignLeft):
+    label = QLabel(text)
+    label.setObjectName(name)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setAlignment(align | Qt.AlignmentFlag.AlignVCenter)
+    return label
+
+
+def _size(n):
+    for unit, scale in (('GiB', 1 << 30), ('MiB', 1 << 20), ('KiB', 1 << 10)):
+        if n >= scale:
+            return f'{n / scale:,.3f}'.rstrip('0').rstrip('.') + ' ' + unit
+    return f'{n:,} B'
+
+
+class _ShortText(QLabel):
+    """Keep long firmware names out of the layout's minimum width."""
+
+    def __init__(self, name, *, centered=False):
+        super().__init__()
+        self._full = ''
+        self.setObjectName(name)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        if centered:
+            self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def display(self, value):
+        self._full = value
+        self.setToolTip(value)
+        self.setText(self.fontMetrics().elidedText(value, Qt.TextElideMode.ElideMiddle, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.display(self._full)
+
+
+class _DropZone(QPushButton):
+    changed = Signal()
+
+    def __init__(self, name, hint, symbol='file'):
+        super().__init__()
+        self.path = None
+        self._name = name
+        self._hint = hint
+        self.setObjectName('zone')
         self.setAcceptDrops(True)
+        self.setAutoDefault(False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet(self.IDLE_STYLE)
+        self.setMinimumHeight(122)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        rows = QVBoxLayout(self)
+        rows.setContentsMargins(12, 10, 12, 10)
+        rows.setSpacing(5)
+        rows.addStretch()
+        self.glyph = _label('', 'zoneGlyph', Qt.AlignmentFlag.AlignHCenter)
+        self.glyph.setPixmap(_symbol(symbol, 26))
+        self.title = _label(name, 'zoneTitle', Qt.AlignmentFlag.AlignHCenter)
+        self.value = _ShortText('zoneValue', centered=True)
+        self.hint = _label('', 'zoneHint', Qt.AlignmentFlag.AlignHCenter)
+        for item in (self.glyph, self.title, self.value, self.hint):
+            item.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            rows.addWidget(item)
+        rows.addStretch()
+        self.set_file(None, notify=False)
 
-        self._label_text = label
-        self._file_path = ""
+    def _highlight(self, dragging=False):
+        self.setProperty('drag', dragging)
+        self.setProperty('loaded', self.path is not None)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
 
-        layout = QVBoxLayout(self)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(4)
+    def set_file(self, path, *, notify=True):
+        self.path = Path(path) if path else None
+        self._highlight()
+        self.glyph.setVisible(self.path is None)
+        self.value.setVisible(self.path is not None)
+        self.title.setText(self._name)
+        self.title.style().unpolish(self.title)
+        self.title.style().polish(self.title)
+        if self.path is None:
+            self.value.display('')
+            self.hint.setText('Drop or browse')
+        else:
+            self.value.display(self.path.name)
+            try:
+                size = _size(firmware.file_size(self.path))
+            except (OSError, ValueError):
+                size = 'File unavailable or empty'
+            self.hint.setText(size)
+        self.setToolTip(str(self.path or self._hint))
+        self.setAccessibleName(f'{self._name}: {self.path or self._hint}')
+        if notify:
+            self.changed.emit()
 
-        self._title_lbl = QLabel(label)
-        self._title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._title_lbl.setStyleSheet(
-            "color: #38bdf8; font-size: 11px; font-weight: bold; "
-            "background: transparent; border: none; font-family: 'Segoe UI', sans-serif;"
-        )
-
-        self._hint_lbl = QLabel("Drop file here or click to browse")
-        self._hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._hint_lbl.setStyleSheet(
-            "color: #64748b; font-size: 10px; background: transparent; border: none; font-family: 'Segoe UI', sans-serif;"
-        )
-
-        self._file_lbl = QLabel("")
-        self._file_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._file_lbl.setWordWrap(True)
-        self._file_lbl.setStyleSheet(
-            "color: #00f3ff; font-size: 11px; font-weight: bold; background: transparent; "
-            "border: none; font-family: 'Consolas', monospace;"
-        )
-
-        layout.addWidget(self._title_lbl)
-        layout.addWidget(self._hint_lbl)
-        layout.addWidget(self._file_lbl)
-
-    # ── Click & Drag events ───────────────────────────────────────────
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()
+    @staticmethod
+    def _dropped(event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile():
+            path = urls[0].toLocalFile()
+            if os.path.isfile(path):
+                return path
+        return None
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        if self._dropped(event):
+            self._highlight(True)
             event.acceptProposedAction()
-            self.setStyleSheet(self.HOVER_STYLE)
+        else:
+            event.ignore()
 
     def dragLeaveEvent(self, event):
-        self.setStyleSheet(
-            self.IDLE_STYLE if not self._file_path else self.LOADED_STYLE
-        )
+        self._highlight()
 
     def dropEvent(self, event):
-        urls = event.mimeData().urls()
-        if urls:
-            self._set_file(urls[0].toLocalFile())
-
-    # ── Public API ─────────────────────────────────────────────────────
-    def set_file(self, path: str):
-        self._set_file(path)
-
-    def get_file(self) -> str:
-        return self._file_path
-
-    def clear(self):
-        self._file_path = ""
-        self._file_lbl.setText("")
-        self._title_lbl.setText(self._label_text)
-        self._title_lbl.setStyleSheet(
-            "color: #38bdf8; font-size: 11px; font-weight: bold; "
-            "background: transparent; border: none; font-family: 'Segoe UI', sans-serif;"
-        )
-        self._hint_lbl.setText("Drop file here or click to browse")
-        self._hint_lbl.setStyleSheet(
-            "color: #64748b; font-size: 10px; background: transparent; border: none; font-family: 'Segoe UI', sans-serif;"
-        )
-        self.setStyleSheet(self.IDLE_STYLE)
-
-    # ── Private ────────────────────────────────────────────────────────
-    def _set_file(self, path: str):
-        if not os.path.isfile(path):
-            return
-        self._file_path = path
-        name = os.path.basename(path)
-        size_b = os.path.getsize(path)
-        size_str = (
-            f"{size_b/1024:.1f} KB"
-            if size_b < 1024 * 1024
-            else f"{size_b/1024/1024:.2f} MB"
-        )
-        self._title_lbl.setText(f"{self._label_text} [LOADED]")
-        self._title_lbl.setStyleSheet(
-            "color: #22c55e; font-size: 10px; font-weight: bold; "
-            "background: transparent; border: none; font-family: 'Segoe UI', sans-serif;"
-        )
-        self._file_lbl.setText(f"{name}\n({size_str})")
-        self._hint_lbl.setText("Click or drop to replace")
-        self._hint_lbl.setStyleSheet(
-            "color: #94a3b8; font-size: 9px; background: transparent; border: none; font-family: 'Segoe UI', sans-serif;"
-        )
-        self.setStyleSheet(self.LOADED_STYLE)
-        self.file_dropped.emit(path)
+        path = self._dropped(event)
+        self._highlight()
+        if path:
+            self.set_file(path)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
 
-# -----------------------------------------------------------------
-#  Main Merge Dialog (Compact & Minimalist)
-# -----------------------------------------------------------------
+class _FileJob(QThread):
+    progress = Signal(int)
+
+    def __init__(self, operation, parent):
+        super().__init__(parent)
+        self.operation = operation
+        self.stop = Event()
+        self.pair = None
+        self.error = ''
+
+    def run(self):
+        try:
+            self.pair = self.operation(progress=self.progress.emit, stopped=self.stop.is_set)
+        except firmware.Cancelled:
+            self.stop.set()
+        except Exception as error:
+            self.error = str(error) or type(error).__name__
+
+
 class MergeDialog(QDialog):
-    """Compact dialog for merging two firmware/binary files into one."""
+    """The Merge sidebar entry opens this dialog. Splitter needs no original chips."""
 
-    _STYLE = """
-        QDialog {
-            background-color: #0b0f15;
-            color: #e2e8f0;
-        }
-        QLabel#TitleLabel {
-            color: #00f3ff;
-            font-size: 15px;
-            font-weight: 800;
-            font-family: 'Segoe UI', sans-serif;
-            letter-spacing: 1.5px;
-        }
-        QLabel#SubLabel {
-            color: #64748b;
-            font-size: 10px;
-            font-family: 'Segoe UI', sans-serif;
-        }
-        QLabel {
-            color: #94a3b8;
-            font-size: 11px;
-            font-family: 'Segoe UI', sans-serif;
-        }
-        QPushButton {
-            background-color: #1e293b;
-            color: #94a3b8;
-            border: 1px solid #334155;
-            border-radius: 6px;
-            padding: 6px 18px;
-            font-family: 'Segoe UI', sans-serif;
-            font-size: 11px;
-            font-weight: bold;
-        }
-        QPushButton:hover {
-            background-color: #334155;
-            color: #ffffff;
-        }
-        QComboBox {
-            background-color: #161e2e;
-            color: #f1f5f9;
-            border: 1px solid #334155;
-            border-radius: 6px;
-            padding: 5px 10px;
-            font-family: 'Segoe UI', sans-serif;
-            font-size: 11px;
-        }
-        QComboBox::drop-down { border: none; }
-        QComboBox QAbstractItemView {
-            background-color: #161e2e;
-            color: #f1f5f9;
-            selection-background-color: #0284c7;
-            selection-color: #ffffff;
-        }
-        QProgressBar {
-            background-color: #0f172a;
-            border: 1px solid #1e293b;
-            border-radius: 4px;
-            min-height: 8px;
-            max-height: 8px;
-            text-align: center;
-        }
-        QProgressBar::chunk {
-            background: #38bdf8;
-            border-radius: 3px;
-        }
-        QFrame#Divider {
-            background-color: #1e293b;
-            max-height: 1px;
-        }
-    """
-
-    # ── Default download folder helper ────────────────────────────────
-    @staticmethod
-    def _downloads_dir() -> str:
-        home = os.path.expanduser("~")
-        dl = os.path.join(home, "Downloads")
-        return dl if os.path.isdir(dl) else home
-
-    # ── Default output filename helper ───────────────────────────────
-    @staticmethod
-    def _default_name(f1: str, f2: str) -> str:
-        return "merged_BIOS_output.bin"
-
-    # ── Constructor ───────────────────────────────────────────────────
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("MERGE — BIOS Tool")
-        self.setStyleSheet(self._STYLE)
-        self.setFixedSize(540, 395)
-        self.setWindowFlags(
-            self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint
-        )
-
-        self._merged_bytes: bytes | None = None
-
-        self._bridge = _WorkerBridge()
-        self._bridge.ready.connect(self._on_merge_ready)
-        self._bridge.failed.connect(self._on_merge_failed)
-        self._bridge.progress.connect(self._on_progress)
-
+        self.setObjectName('MergeTool')
+        self.setWindowTitle('Merge / Splitter — R1 BIOS Tool')
+        self.setStyleSheet(_STYLE)
+        self._job = None
+        self._record = None
+        self._manual_xml = False
+        self._manual_image = False
+        self._folder = None
+        self._splitting = False
         self._build_ui()
-        self._update_state()
+        self._switch(False)
+        self.setMinimumWidth(500)
+        self.resize(580, self.sizeHint().height())
 
-    # ── UI Construction ────────────────────────────────────────────────
+    def _button(self, text, callback):
+        button = QPushButton(text)
+        button.setAutoDefault(False)
+        button.setMinimumHeight(33)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(callback)
+        return button
+
+    def _zone_pair(self, left, right):
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(14)
+        row.addWidget(left, 1)
+        row.addWidget(right, 1)
+        for zone in (left, right):
+            zone.clicked.connect(partial(self._browse, zone))
+        self._pages.addWidget(page)
+
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(10)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(15)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        modes = QFrame()
+        modes.setObjectName('modeBar')
+        tabs = QHBoxLayout(modes)
+        tabs.setContentsMargins(3, 3, 3, 3)
+        tabs.setSpacing(3)
+        self._tabs = QButtonGroup(self)
+        self._merge_tab = self._button('Merge', lambda: self._switch(False))
+        self._splitter_btn = self._button('Splitter', lambda: self._switch(True))
+        for button, symbol in ((self._merge_tab, 'merge'), (self._splitter_btn, 'split')):
+            button.setObjectName('mode')
+            button.setCheckable(True)
+            button.setMinimumWidth(105)
+            icon = QIcon()
+            icon.addPixmap(_symbol(symbol, 18, '#a6bdd1'), QIcon.Mode.Normal, QIcon.State.Off)
+            icon.addPixmap(_symbol(symbol, 18), QIcon.Mode.Normal, QIcon.State.On)
+            button.setIcon(icon)
+            button.setIconSize(QSize(18, 18))
+            self._tabs.addButton(button)
+            tabs.addWidget(button)
+        top.addWidget(modes)
+        top.addStretch()
+        self._total = _label('', 'size')
+        top.addWidget(self._total)
+        self._details = self._button('Details', self._toggle_details)
+        self._details.setCheckable(True)
+        self._details.setObjectName('details')
+        self._details.setIconSize(QSize(16, 16))
+        self._details.setToolTip('Show file order, byte offsets and exact sizes')
+        top.addWidget(self._details)
+        root.addLayout(top)
 
-        # Header Title
-        title = QLabel("FIRMWARE MERGE TOOL")
-        title.setObjectName("TitleLabel")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(title)
+        self._pages = QStackedWidget()
+        self._pages.setMinimumHeight(142)
+        self._zone1 = _DropZone('Primary file', 'Select the primary binary')
+        self._zone2 = _DropZone('Secondary file', 'Select the secondary binary')
+        self._image_zone = _DropZone('Merged file', 'Select the original or rebuilt binary')
+        self._xml_zone = _DropZone('XML record', 'Select the XML to load the original merged file', 'xml')
+        self._zone_pair(self._zone1, self._zone2)
+        self._zone_pair(self._image_zone, self._xml_zone)
+        self._zone1.changed.connect(self._update_state)
+        self._zone2.changed.connect(self._update_state)
+        self._image_zone.changed.connect(self._choose_image)
+        self._xml_zone.changed.connect(self._choose_xml)
+        root.addWidget(self._pages, 1)
 
-        sub = QLabel("Drop or click to select two binary files to merge into one")
-        sub.setObjectName("SubLabel")
-        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(sub)
-
-        # Divider
-        divider = QFrame()
-        divider.setObjectName("Divider")
-        root.addWidget(divider)
-
-        # ── Drop zones Row (Clickable & Drag-and-drop) ─────────────────
-        zones_row = QHBoxLayout()
-        zones_row.setSpacing(10)
-
-        # Zone 1 (Primary File)
-        self._zone1 = _DropZone("PRIMARY FILE")
-        self._zone1.clicked.connect(lambda: self._browse(self._zone1))
-        self._zone1.file_dropped.connect(self._update_state)
-
-        # Plus Sign Separator
-        plus = QLabel("+")
-        plus.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        plus.setStyleSheet("color: #00f3ff; font-size: 26px; font-weight: bold;")
-        plus.setFixedWidth(28)
-
-        # Zone 2 (Secondary File)
-        self._zone2 = _DropZone("SECONDARY FILE")
-        self._zone2.clicked.connect(lambda: self._browse(self._zone2))
-        self._zone2.file_dropped.connect(self._update_state)
-
-        zones_row.addWidget(self._zone1, stretch=1)
-        zones_row.addWidget(plus)
-        zones_row.addWidget(self._zone2, stretch=1)
-        root.addLayout(zones_row)
-
-        # ── Merge mode Row ────────────────────────────────────────────
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(8)
-        mode_lbl = QLabel("Merge Mode:")
-        mode_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: bold;")
-        self._mode_combo = QComboBox()
-        self._mode_combo.addItems([
-            "Append  (Primary + Secondary)",
-            "Prepend (Secondary + Primary)",
-        ])
-        mode_row.addWidget(mode_lbl)
-        mode_row.addWidget(self._mode_combo)
-        mode_row.addStretch()
-        root.addLayout(mode_row)
-
-        # ── Compact Info / Status Strip ───────────────────────────────
-        self._info_lbl = QLabel("Select two binary files to begin.")
-        self._info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._info_lbl.setWordWrap(True)
-        root.addWidget(self._info_lbl)
-
-        # ── Progress bar ──────────────────────────────────────────────
+        panel = self._map_panel = QFrame()
+        panel.setObjectName('map')
+        panel.hide()
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(13, 9, 13, 10)
+        grid.setHorizontalSpacing(13)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(1, 1)
+        right = Qt.AlignmentFlag.AlignRight
+        for col, name in enumerate(('PART', 'SOURCE FILE', 'START OFFSET', 'SIZE IN BYTES')):
+            align = right if col > 1 else Qt.AlignmentFlag.AlignLeft
+            grid.addWidget(_label(name, 'column', align), 0, col)
+        self._rows = []
+        for index in (1, 2):
+            row = (_label('', 'mapName'), _ShortText('mapName'),
+                   _label('', 'numeric', right), _label('', 'numeric', right))
+            self._rows.append(row)
+            for col, widget in enumerate(row):
+                grid.addWidget(widget, index, col)
+        root.addWidget(panel)
         self._progress = QProgressBar()
-        self._progress.setRange(0, 100)
-        self._progress.setValue(0)
-        self._progress.setVisible(False)
+        self._progress.setFixedHeight(6)
+        self._progress.setTextVisible(False)
+        self._progress.hide()
         root.addWidget(self._progress)
+        self._info_lbl = _label('')
+        self._info_lbl.setWordWrap(True)
+        self._info_lbl.hide()
+        root.addWidget(self._info_lbl)
+        footer = QHBoxLayout()
+        footer.setSpacing(9)
+        self._mode_title = _label('Order')
+        footer.addWidget(self._mode_title)
+        self._mode_combo = QComboBox()
+        self._mode_combo.setMinimumHeight(33)
+        self._mode_combo.setAccessibleName('Merge order')
+        self._mode_combo.addItem('Primary first', 'append')
+        self._mode_combo.addItem('Secondary first', 'prepend')
+        self._mode_combo.setToolTip('Append: primary first. Prepend: secondary first.')
+        self._mode_combo.currentIndexChanged.connect(self._update_state)
+        footer.addWidget(self._mode_combo)
+        self._saved_order = _label('', 'mapName')
+        footer.addWidget(self._saved_order)
+        footer.addStretch()
+        self._open_btn = self._button('Open folder', self._open_folder)
+        self._open_btn.hide()
+        footer.addWidget(self._open_btn)
+        self._cancel = self._button('Cancel', self.reject)
+        footer.addWidget(self._cancel)
+        self._merge_btn = self._button('Merge', self._start_merge)
+        self._merge_btn.setToolTip('Save a merged binary and a matching XML record')
+        self._split_btn = self._button('Split', self._start_split)
+        self._split_btn.setToolTip('Save both parts in a new folder without overwriting the originals')
+        for action in (self._merge_btn, self._split_btn):
+            action.setObjectName('action')
+            action.setMinimumWidth(100)
+            footer.addWidget(action)
+        root.addLayout(footer)
 
-        # ── Action buttons ────────────────────────────────────────────
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
+    def _switch(self, split):
+        if self._job is not None:
+            return
+        self._splitting = split
+        self._pages.setCurrentIndex(int(split))
+        self._splitter_btn.setChecked(split)
+        self._merge_tab.setChecked(not split)
+        self._details.setChecked(False)
+        self._mode_title.setVisible(not split)
+        self._mode_combo.setVisible(not split)
+        self._saved_order.setVisible(split)
+        self._split_btn.setVisible(split)
+        self._merge_btn.setVisible(not split)
+        self._update_state()
 
-        close_btn = QPushButton("Cancel")
-        close_btn.setFixedHeight(36)
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.clicked.connect(self.reject)
+    def _toggle_details(self):
+        expanded = self._details.isChecked() and not self._details.isHidden()
+        self._map_panel.setVisible(expanded)
+        self._details.setIcon(QIcon(_symbol('up' if expanded else 'down', 16)))
+        self._fit_height()
 
-        self._merge_btn = QPushButton("MERGE")
-        self._merge_btn.setFixedHeight(36)
-        self._merge_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    def _fit_height(self):
+        # Keep the window compact when the preview or a status message disappears.
+        self.layout().activate()
+        self.resize(self.width(), self.layout().sizeHint().height())
+
+    def _browse(self, zone):
+        is_xml = zone is self._xml_zone
+        seed = zone.path
+        if self._splitting and (not seed or not seed.parent.is_dir()):
+            seed = self._image_zone.path if is_xml else self._xml_zone.path
+        choice, _ = QFileDialog.getOpenFileName(
+            self, 'Select merge XML' if is_xml else 'Select a binary file',
+            str(seed.parent) if seed else '', 'R1 merge record (*.xml)' if is_xml else _BINARY_FILTER)
+        if choice:
+            zone.set_file(choice)
+
+    def _choose_image(self):
+        path = self._image_zone.path
+        self._manual_image = path is not None
+        if not self._manual_xml:
+            sibling = path.with_suffix('.xml') if path and path.suffix.lower() != '.xml' else None
+            self._xml_zone.set_file(sibling if sibling and sibling.is_file() else None, notify=False)
+        self._update_state()
+
+    def _choose_xml(self):
+        xml = self._xml_zone.path
+        self._manual_xml = xml is not None
+        if not self._manual_image or not self._image_zone.path.is_file():
+            # Never retain a previous automatic choice across records, even on parse failure.
+            self._manual_image = False
+            self._image_zone.set_file(None, notify=False)
+            if xml:
+                try:
+                    record = firmware.read_record(xml)
+                    candidate = firmware.find_recorded_image(xml, record)
+                except (OSError, ValueError):
+                    candidate = None  # _update_state reports the record error.
+                if candidate is not None:
+                    self._image_zone.set_file(candidate, notify=False)
+        self._update_state()
+
+    def _missing_inputs(self):
+        image, xml = self._image_zone.path, self._xml_zone.path
+        missing = []
+        for label, path in (('Merged file', image), ('XML record', xml)):
+            if not path or not path.is_file():
+                missing.append(label)
+        if len(missing) == 2:
+            return 'Merged file and XML record not loaded. Select the merge XML first.'
+        if missing == ['Merged file']:
+            return 'Merged file not loaded. Select the moved or rebuilt binary manually.'
+        if missing:
+            return 'XML record not loaded. Select the XML saved with the original merge.'
+        return ''
+
+    def _split_preview(self):
+        image, xml = self._image_zone.path, self._xml_zone.path
+        self._image_zone.title.setText('Merged file')
+        self._xml_zone.title.setText('XML record')
+        missing = self._missing_inputs()
+        # Keep Split clickable when inputs are missing so it can explain what is needed.
+        self._split_btn.setEnabled(bool(missing))
+        if not xml or not xml.is_file():
+            return
+        record = firmware.read_record(xml) if missing else firmware.check_split(image, xml)
+        self._show_layout(record.mode, record.parts)
+        if missing:
+            self._message('Merged file not found. Select it manually.', '#ffbb87')
+            return
+        self._record = record
+        self._split_btn.setEnabled(True)
+        if not self._manual_image:
+            self._image_zone.title.setText('Merged file  ·  Auto')
+        if record.image_path is None:
+            self._message('Legacy XML: check the order and sizes.', '#ffbb87')
+
+    def _message(self, text='', color='#a8bed5'):
+        self._info_lbl.setStyleSheet(f'QLabel {{ color: {color}; }}')
+        self._info_lbl.setText(text)
+        self._info_lbl.setVisible(bool(text))
+        self._fit_height()
+
+    def _show_layout(self, mode=None, parts=()):
+        self._details.setVisible(bool(parts))
+        self._total.setVisible(bool(parts))
+        self._saved_order.setVisible(self._splitting and bool(parts))
+        if not parts:
+            self._map_panel.hide()
+            return
+        total = sum(part.size for part in parts)
+        self._total.setText(_size(total))
+        self._total.setToolTip(f'Total: {total:,} bytes')
+        self._saved_order.setText('Primary first' if mode == 'append' else 'Secondary first')
+        for index, (role, name, start, size) in enumerate(self._rows):
+            part = parts[index]
+            role.setObjectName(part.role)
+            role.style().unpolish(role)
+            role.style().polish(role)
+            role.setText(part.role.title())
+            name.display(part.name)
+            start.setText(f'0x{part.offset:08X}')
+            size.setText(f'{part.size:,}')
+
+    @Slot()
+    def _update_state(self):
+        if self._job is not None:
+            return
+        self._open_btn.hide()
+        self._record = None
         self._merge_btn.setEnabled(False)
-        self._apply_merge_btn_style(False)
-        self._merge_btn.clicked.connect(self._start_merge)
-
-        btn_row.addWidget(close_btn)
-        btn_row.addStretch()
-        btn_row.addWidget(self._merge_btn)
-        root.addLayout(btn_row)
-
-    # ── Style Helper for MERGE Button ─────────────────────────────────
-    def _apply_merge_btn_style(self, enabled: bool):
-        if enabled:
-            self._merge_btn.setStyleSheet("""
-                QPushButton {
-                    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                        stop:0 #38bdf8, stop:0.5 #0ea5e9, stop:1 #0284c7);
-                    color: #041018;
-                    border: 1px solid #7dd3fc;
-                    border-radius: 6px;
-                    font-size: 12px;
-                    font-weight: 900;
-                    letter-spacing: 1.5px;
-                    padding: 0 28px;
-                }
-                QPushButton:hover {
-                    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                        stop:0 #7dd3fc, stop:0.5 #38bdf8, stop:1 #0ea5e9);
-                    color: #000000;
-                    border-color: #bae6fd;
-                }
-                QPushButton:pressed {
-                    background: #0369a1;
-                }
-            """)
-        else:
-            self._merge_btn.setStyleSheet("""
-                QPushButton {
-                    background: #161e2e;
-                    color: #475569;
-                    border: 1px solid #1e293b;
-                    border-radius: 6px;
-                    font-size: 12px;
-                    font-weight: 900;
-                    letter-spacing: 1.5px;
-                    padding: 0 28px;
-                }
-            """)
-
-    # ── Actions ────────────────────────────────────────────────────────
-    def _browse(self, zone: _DropZone):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Firmware File", "",
-            "Firmware Files (*.bin *.rom *.cap *.fd *.img *.exe *.zip);;All Files (*)"
-        )
-        if path:
-            zone.set_file(path)
-            self._update_state()
-
-    def _update_state(self, *_):
-        f1 = self._zone1.get_file()
-        f2 = self._zone2.get_file()
-        ready = bool(f1 and f2)
-        self._merge_btn.setEnabled(ready)
-        self._apply_merge_btn_style(ready)
-
-        if ready:
-            s1 = os.path.getsize(f1)
-            s2 = os.path.getsize(f2)
-            total = s1 + s2
-
-            def _fmt(b):
-                return (
-                    f"{b/1024:.1f} KB"
-                    if b < 1024 * 1024
-                    else f"{b/1024/1024:.2f} MB"
-                )
-
-            default_name = self._default_name(f1, f2)
-            self._info_lbl.setText(
-                f"Ready to merge: ~{_fmt(total)} ({_fmt(s1)} + {_fmt(s2)})\n"
-                f"Auto-save location: Downloads / {default_name}"
-            )
-            self._info_lbl.setStyleSheet("""
-                QLabel {
-                    color: #38bdf8;
-                    font-size: 10px;
-                    font-family: 'Consolas', monospace;
-                    background-color: #081523;
-                    border: 1px solid #0284c7;
-                    border-radius: 6px;
-                    padding: 6px 10px;
-                }
-            """)
-        else:
-            self._info_lbl.setText("Select two binary files to merge them into one.")
-            self._info_lbl.setStyleSheet("""
-                QLabel {
-                    color: #64748b;
-                    font-size: 10px;
-                    font-family: 'Segoe UI', sans-serif;
-                    background-color: #0a0e16;
-                    border: 1px solid #1a2332;
-                    border-radius: 6px;
-                    padding: 6px 10px;
-                }
-            """)
+        self._split_btn.setEnabled(False)
+        mode = self._mode_combo.currentData()
+        self._show_layout()
+        self._info_lbl.clear()
+        self._info_lbl.hide()
+        try:
+            if self._splitting:
+                self._split_preview()
+            else:
+                inputs = {'primary': self._zone1.path, 'secondary': self._zone2.path}
+                if not all(inputs.values()):
+                    return
+                parts = []
+                offset = 0
+                for role in firmware.ORDERS[mode]:
+                    path = inputs[role]
+                    size = firmware.file_size(path)
+                    parts.append(firmware.Part(role, path.name, offset, size, ''))
+                    offset += size
+                self._show_layout(mode, parts)
+                self._merge_btn.setEnabled(True)
+        except (OSError, ValueError) as error:
+            self._message(str(error), '#ffbb87')
+        finally:
+            self._toggle_details()
 
     def _start_merge(self):
-        """Read both files and merge them in a background thread."""
-        f1 = self._zone1.get_file()
-        f2 = self._zone2.get_file()
-        mode = self._mode_combo.currentIndex()  # 0=append, 1=prepend
-
-        self._merge_btn.setEnabled(False)
-        self._progress.setVisible(True)
-        self._progress.setValue(0)
-        self._info_lbl.setText("Merging in memory...")
-
-        def _worker():
-            try:
-                self._bridge.progress.emit(15)
-                with open(f1, "rb") as fh:
-                    data1 = fh.read()
-                self._bridge.progress.emit(45)
-                with open(f2, "rb") as fh:
-                    data2 = fh.read()
-                self._bridge.progress.emit(75)
-                merged = (data1 + data2) if mode == 0 else (data2 + data1)
-                self._bridge.progress.emit(100)
-                self._bridge.ready.emit(_BytesHolder(merged))
-            except Exception as exc:
-                self._bridge.failed.emit(str(exc))
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    # ── Signal callbacks (main thread) ────────────────────────────────
-    def _on_progress(self, val: int):
-        self._progress.setValue(val)
-
-    def _on_merge_ready(self, holder: _BytesHolder):
-        """Merge done in memory — now open Save As dialog automatically."""
-        self._merged_bytes = holder.data
-        self._progress.setVisible(False)
-        self._merge_btn.setEnabled(True)
-
-        f1 = self._zone1.get_file()
-        f2 = self._zone2.get_file()
-        default_name = self._default_name(f1, f2)
-        default_path = os.path.join(self._downloads_dir(), default_name)
-
-        # ── Auto-open Save As dialog ──────────────────────────────────
-        save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save Merged Firmware As",
-            default_path,
-            "Binary Files (*.bin);;ROM Files (*.rom);;All Files (*.*)",
-        )
-
-        if not save_path:
-            self._info_lbl.setText("Save cancelled. Click MERGE again to retry.")
-            self._info_lbl.setStyleSheet("color: #f59e0b; font-size: 10px; font-family: 'Consolas', monospace; background-color: #081523; border: 1px solid #f59e0b; border-radius: 6px; padding: 6px 10px;")
-            self._merged_bytes = None
+        if self._job or self._splitting:
             return
-
-        # ── Write to disk ─────────────────────────────────────────────
+        self._update_state()
+        if not self._merge_btn.isEnabled():
+            return
+        primary, secondary = self._zone1.path, self._zone2.path
         try:
-            with open(save_path, "wb") as fout:
-                fout.write(self._merged_bytes)
-        except Exception as exc:
-            self._on_merge_failed(str(exc))
+            default = firmware.suggest_merge_path(primary)
+        except (OSError, ValueError) as error:
+            self._message(str(error), '#ffbb87')
             return
+        choice, _ = QFileDialog.getSaveFileName(
+            self, 'Save merged firmware and XML record', str(default),
+            'Binary files (*.bin);;ROM files (*.rom);;All files (*)',
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if not choice:
+            self._message('Save cancelled.')
+            return
+        operation = partial(firmware.prepare_merge, primary, secondary, choice, self._mode_combo.currentData())
+        self._start_job(operation, 'Merging…')
 
-        size = len(self._merged_bytes)
-        size_str = (
-            f"{size/1024:.1f} KB"
-            if size < 1024 * 1024
-            else f"{size/1024/1024:.2f} MB"
-        )
-        self._merged_bytes = None
+    def _start_split(self):
+        if self._job or not self._splitting:
+            return
+        missing = self._missing_inputs()
+        if missing:
+            self._update_state()
+            QMessageBox.warning(self, 'Missing split input', missing)
+            return
+        expected = self._record
+        self._update_state()
+        if self._record is None:
+            return
+        if self._record != expected:
+            self._details.setChecked(True)
+            self._toggle_details()
+            self._message('Inputs changed. Check the sizes and try again.', '#ffbb87')
+            return
+        image, xml = self._image_zone.path, self._xml_zone.path
+        directory = QFileDialog.getExistingDirectory(self, 'Choose where to create the split folder', str(image.parent))
+        if not directory:
+            self._message('Split cancelled.')
+            return
+        operation = partial(firmware.prepare_split, image, xml, directory, expected=expected)
+        self._start_job(operation, 'Checking files…')
 
-        self._info_lbl.setText(f"Saved: {os.path.basename(save_path)}  ({size_str})")
-        self._info_lbl.setStyleSheet("color: #00ff88; font-size: 10px; font-family: 'Consolas', monospace; background-color: #081523; border: 1px solid #00ff88; border-radius: 6px; padding: 6px 10px;")
+    def _start_job(self, operation, message):
+        self._job = _FileJob(operation, self)
+        for widget in (self._merge_tab, self._splitter_btn, self._pages, self._mode_combo,
+                       self._merge_btn, self._split_btn):
+            widget.setEnabled(False)
+        self._cancel.setText('Stop')
+        self._open_btn.hide()
+        self._progress.setValue(0)
+        self._progress.show()
+        self._message(message)
+        self._job.progress.connect(self._progress.setValue)
+        self._job.finished.connect(self._finish_job)
+        self._job.start()
 
-        QMessageBox.information(
-            self,
-            "Merge Successful",
-            f"Files merged and saved successfully!\n\n"
-            f"Output : {save_path}\n"
-            f"Size   : {size_str}",
-        )
+    def _confirm_edits(self, pair):
+        changed = ' and '.join(role.title() for role in pair.changed)
+        box = QMessageBox(self)
+        box.setWindowTitle('Check split boundaries')
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f'Changed data: {changed}' if pair.changed else 'Legacy XML record')
+        details = '\n'.join(f'{part.role.title()}: {part.name}  ·  {part.size:,} bytes'
+                            for part in pair.record.parts)
+        boundary = pair.record.parts[1].offset
+        box.setInformativeText(
+            f'Original: {pair.record.image}\nSelected: {self._image_zone.path.name}\n\n'
+            f'{details}\nSplit at byte {boundary:,} (0x{boundary:08X}).\n\n'
+            'Confirm the XML matches this file and the split point has not moved. Edits are kept.')
+        box.setDetailedText(f'Merged file: {self._image_zone.path}\nXML record: {self._xml_zone.path}')
+        action = 'Split edited file' if pair.changed else 'Split using legacy XML'
+        approve = box.addButton(action, QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is approve
 
-    def _on_merge_failed(self, error: str):
-        self._progress.setVisible(False)
-        self._merge_btn.setEnabled(True)
-        self._merged_bytes = None
-        self._info_lbl.setText(f"Error: {error}")
-        self._info_lbl.setStyleSheet("color: #ff4444; font-size: 10px; font-family: 'Consolas', monospace; background-color: #081523; border: 1px solid #ff4444; border-radius: 6px; padding: 6px 10px;")
-        QMessageBox.critical(
-            self, "Merge Failed", f"An error occurred:\n\n{error}"
-        )
+    @Slot()
+    def _finish_job(self):
+        job = self._job
+        pair = job.pair
+        self._progress.hide()
+        result = None
+        message = 'Cancelled.'
+        color = '#ffbb87'
+        try:
+            if job.error:
+                message = job.error
+            elif pair and not job.stop.is_set():
+                review = pair.split and (pair.changed or pair.record.image_path is None)
+                if not review or self._confirm_edits(pair):
+                    if not job.stop.is_set():
+                        result = pair.commit(allow_edits=bool(review))
+        except (OSError, ValueError) as error:
+            message = str(error)
+        finally:
+            if pair and result is None:
+                pair.discard()
+            self._job = None
+            job.deleteLater()
+            self._cancel.setText('Cancel')
+            self._cancel.setEnabled(True)
+            for widget in (self._merge_tab, self._splitter_btn, self._pages, self._mode_combo):
+                widget.setEnabled(True)
+            self._update_state()
+        if result:
+            first, second = result
+            self._folder = first.parent
+            self._open_btn.setToolTip(f'{first}\n{second}')
+            self._open_btn.show()
+            color = '#80e3cf'
+            if pair.split:
+                message = 'Both parts saved.'
+            else:
+                self._manual_xml = True  # Retain this record when choosing a renamed rebuild.
+                self._manual_image = False
+                self._image_zone.set_file(first, notify=False)
+                self._xml_zone.set_file(second, notify=False)
+                message = 'Merged file and XML saved.'
+        self._message(message, color)
+
+    def _open_folder(self):
+        if self._folder and self._folder.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._folder)))
+
+    def reject(self):
+        if self._job:
+            self._job.stop.set()
+            self._cancel.setEnabled(False)
+            self._message('Stopping…')
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._job:
+            self.reject()
+            event.ignore()
+            return
+        super().closeEvent(event)

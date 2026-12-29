@@ -1,8 +1,8 @@
-"""Download-only HP, Dell, Lenovo, ASUS and Acer firmware picker for R1's Python DMI panel."""
+"""One firmware picker for the DMI context menu and the BIOS RG window."""
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
@@ -16,8 +16,8 @@ import model_bios_download as model_catalog
 
 
 _STYLE = '''
-QDialog#hpBiosPicker { background: #151d27; }
-QDialog#hpBiosPicker QLabel { color: #e7eff6; background: transparent; border: none; }
+QWidget#hpBiosPicker { background: #151d27; }
+QWidget#hpBiosPicker QLabel { color: #e7eff6; background: transparent; border: none; }
 QLabel#eyebrow { color: #6dd4ca; font-size: 11px; font-weight: bold; }
 QLabel#heading { color: #f2f7fa; font-size: 23px; font-weight: bold; }
 QLabel#subtle, QLabel#count { color: #b2c3d3; }
@@ -46,6 +46,32 @@ QPushButton:disabled, QPushButton#download:disabled { background: #273440; color
 '''
 
 
+_PANE_STYLE = """
+QFrame#hpBiosPicker {
+    background: #141e2b; border: 1px solid #2b4559; border-radius: 18px;
+    font-family: 'Segoe UI'; font-size: 12px;
+}
+QFrame#hpBiosPicker QLabel#eyebrow { color: #5ee6e2; font-size: 11px; letter-spacing: 1px; }
+QFrame#hpBiosPicker QLabel#heading { font-size: 21px; color: #f1f7fc; }
+QFrame#hpBiosPicker QLabel#subtle { color: #acbed0; }
+QFrame#hpBiosPicker QLabel#section { font-size: 14px; }
+QFrame#hpBiosPicker QLabel#board { background: #11333f; color: #8cf3e8; }
+QFrame#hpBiosPicker QLabel#status[tone="error"] { color: #ffbc92; }
+QFrame#hpBiosPicker QLabel#status[tone="success"] { color: #83e7c8; }
+QFrame#hpBiosPicker QLabel#explain { color: #bfcede; font-size: 13px; }
+QFrame#hpBiosPicker QLabel#requirement { color: #ffc284; font-size: 15px; font-weight: bold; }
+QFrame#hpBiosPicker QFrame#intro { background: #101926; border: 1px solid #2d4258; border-radius: 12px; }
+QFrame#hpBiosPicker QTableWidget#versions::item { padding: 1px 4px; }
+QFrame#hpBiosPicker QHeaderView::section { padding: 5px 4px; }
+QFrame#hpBiosPicker QPushButton#showVersions {
+    background: #66e4d3; color: #072b30; border: 1px solid #82efe1;
+    padding: 10px 20px; font-size: 14px; font-weight: bold; border-radius: 7px;
+}
+QFrame#hpBiosPicker QPushButton#showVersions:hover { background: #92f3df; }
+QFrame#hpBiosPicker QPushButton#showVersions:focus { border-color: white; }
+"""
+
+
 def _label(text, name, wrap=False):
     widget = QLabel(text)
     widget.setObjectName(name)
@@ -65,17 +91,19 @@ def _discard_results(queue):
             result.staging.cleanup()
 
 
-class HPBiosDialog(QDialog):
-    def __init__(self, parent, identity, still_current, *, brand="HP"):
-        super().__init__(parent)
+class _BiosPicker:
+    """Shared catalog UI and worker lifecycle. A pane is never a second modal dialog."""
+
+    embedded = False
+
+    def _setup_picker(self, identity, still_current, brand):
         self.brand = brand
         self.provider = hp.provider_for(brand)
         self.model_lookup = brand in model_catalog.BRANDS
         column = {'HP': 'SoftPaq', 'Dell': 'Release ID', 'Lenovo': 'Package ID'}.get(brand, 'Package')
         self.setWindowTitle(f'Download {brand} BIOS')
         self.setObjectName('hpBiosPicker')
-        self.setStyleSheet(_STYLE)
-        self.setSizeGripEnabled(True)
+        self.setStyleSheet(_STYLE + _PANE_STYLE if self.embedded else _STYLE)
         self.identity = identity
         self.still_current = still_current
         self.stop = Event()
@@ -83,8 +111,9 @@ class HPBiosDialog(QDialog):
         self.packages = []
         self.phase = 'loading'
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
+        self.outer = layout = QVBoxLayout(self)
+        side_margin = 18 if self.embedded else 20
+        layout.setContentsMargins(side_margin, 16, side_margin, 16)
         layout.setSpacing(8)
         brand_row = QHBoxLayout()
         brand_row.addWidget(_label('R1  /  FIRMWARE LIBRARY', 'eyebrow'))
@@ -98,6 +127,13 @@ class HPBiosDialog(QDialog):
         self.models = _label(f'Matching the target device to the official {brand} catalog.', 'subtle', True)
         layout.addWidget(self.models)
         layout.addSpacing(4)
+        if self.embedded:
+            self.catalog = QWidget()
+            self.catalog.hide()
+            self.outer.addWidget(self.catalog, 1)
+            layout = QVBoxLayout(self.catalog)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(8)
 
         tools = QHBoxLayout()
         tools.addWidget(_label('Available versions', 'section'))
@@ -121,6 +157,11 @@ class HPBiosDialog(QDialog):
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        if self.embedded:
+            self.table.setMinimumHeight(95)
+            self.table.setMinimumWidth(0)
+            self.table.horizontalHeader().setMinimumSectionSize(75)
+            self.table.verticalHeader().setDefaultSectionSize(28)
         self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
@@ -162,7 +203,9 @@ class HPBiosDialog(QDialog):
         self.retry.hide()
         self.retry.clicked.connect(self.lookup)
         self.close_button = QPushButton('Close')
-        self.close_button.clicked.connect(self.reject)
+        if self.embedded:
+            self.close_button.hide()
+        self.close_button.clicked.connect(self._cancel_transfer if self.embedded else self.reject)
         self.save = QPushButton('Download Now')
         self.save.setObjectName('download')
         self.save.setEnabled(False)
@@ -179,11 +222,7 @@ class HPBiosDialog(QDialog):
         self.find_shortcut.activated.connect(self.focus_filter)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
-        self.timer.start(100)
-        self.finished.connect(lambda _: self.cancel())
-        screen = self.screen().availableGeometry()
-        self.resize(min(740, screen.width() - 32), min(565, screen.height() - 72))
-        self.lookup()
+        self.timer.setInterval(100)
 
     def focus_filter(self):
         if self.filter.isEnabled():
@@ -200,6 +239,7 @@ class HPBiosDialog(QDialog):
     def lookup(self):
         if self.stop.is_set() or not self.still_current():
             return
+        self.timer.start()
         self.phase = 'loading'
         self.retry.hide()
         self.message('Looking up the device and its BIOS versions…')
@@ -299,7 +339,7 @@ class HPBiosDialog(QDialog):
         row = self.table.currentRow()
         valid = 0 <= row < len(self.packages) and not self.table.isRowHidden(row)
         self.save.setEnabled(valid and self.phase == 'ready')
-        self.export.setVisible(self.model_lookup and valid and row == self.saved_row)
+        self.export.setVisible(not self.embedded and self.model_lookup and valid and row == self.saved_row)
         self.export.setEnabled(self.phase == 'ready')
         self.summary.setVisible(valid)
         if valid:
@@ -362,12 +402,8 @@ class HPBiosDialog(QDialog):
                     self.message(f'Downloading from {self.brand}… {value}%')
             else:
                 self.bar.hide()
-                self.close_button.setText('Close')
                 if self.packages:
-                    self.phase = 'ready'
-                    self.filter.setEnabled(True)
-                    self.table.setEnabled(True)
-                    self.selection_changed()
+                    self._restore_selection()
                     if kind == 'prepared':
                         try:
                             value.publish()
@@ -375,7 +411,10 @@ class HPBiosDialog(QDialog):
                             self.message(f'Not saved: {error}', 'error')
                         else:
                             version = value.package.version or value.package.number
-                            if self.model_lookup:
+                            if self.embedded:
+                                self.message(f'{self.brand} BIOS {version} saved to R1.', 'success')
+                                self.package_saved.emit(self.catalog_board, value.package)
+                            elif self.model_lookup:
                                 self.saved_row = self.table.currentRow()
                                 self.selection_changed()
                                 self.message(f'Saved to R1  ·  {value.package.assurance}. '
@@ -393,9 +432,20 @@ class HPBiosDialog(QDialog):
                     self.models.setText('No package selected. Check the device details or retry the catalog lookup.')
                     self.retry.show()
 
+    def _restore_selection(self):
+        self.phase = 'ready'
+        self.close_button.setText('Close')
+        self.close_button.setVisible(not self.embedded)
+        self.filter.setEnabled(True)
+        self.table.setEnabled(True)
+        self.selection_changed()
+        if self.embedded:
+            self.downloading.emit(False)
+
     def download_selected(self):
         row = self.table.currentRow()
-        if (self.phase != 'ready' or not self.still_current() or not 0 <= row < len(self.packages)
+        if (self.stop.is_set() or not self.isEnabled() or self.phase != 'ready'
+                or not self.still_current() or not 0 <= row < len(self.packages)
                 or self.table.isRowHidden(row)):
             return
         package = self.packages[row]
@@ -405,6 +455,9 @@ class HPBiosDialog(QDialog):
         self.table.setEnabled(False)
         self.save.setEnabled(False)
         self.close_button.setText('Cancel download')
+        if self.embedded:
+            self.close_button.show()
+            self.downloading.emit(True)
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
         self.bar.show()
@@ -418,3 +471,100 @@ class HPBiosDialog(QDialog):
         brand = self.brand
         self.run_job('prepared', lambda: firmware_cache.prepare_download(
             identity, board, models, package, stopped, progress, brand=brand))
+
+
+class HPBiosDialog(QDialog, _BiosPicker):
+    """Standalone picker opened from Model or Serial No."""
+
+    def __init__(self, parent, identity, still_current, *, brand='HP'):
+        super().__init__(parent)
+        self._setup_picker(identity, still_current, brand)
+        self.setSizeGripEnabled(True)
+        self.finished.connect(lambda _: self.cancel())
+        screen = self.screen().availableGeometry()
+        self.resize(min(740, screen.width() - 32), min(565, screen.height() - 72))
+        self.lookup()
+
+
+class BiosLibraryPane(QFrame, _BiosPicker):
+    """The left side of BIOS RG. Opening an offline extractor is still local-only."""
+
+    embedded = True
+    downloading = Signal(bool)
+    package_saved = Signal(str, object)
+    invalidated = Signal()
+
+    def __init__(self, parent, identity, still_current, *, brand, model='', error=''):
+        super().__init__(parent)
+        self._setup_picker(identity, still_current, brand)
+        self.phase = 'idle'
+        self.intro = QFrame()
+        self.intro.setObjectName('intro')
+        self.outer.addWidget(self.intro, 1)
+        intro = QVBoxLayout(self.intro)
+        intro.setContentsMargins(24, 20, 24, 20)
+        intro.setSpacing(14)
+        intro.addStretch()
+        if identity is None:
+            self.phase = 'unavailable'
+            self.heading.setText('Download BIOS')
+            self.models.setText('The firmware library needs the current backup’s DMI information.')
+            title = _label('Check device information', 'requirement')
+            description = error or 'Run Extract DMI on the current backup, then reopen BIOS RG.'
+        else:
+            target = getattr(identity, 'machine', '') if brand == 'Lenovo' else getattr(identity, 'board', '')
+            if target:
+                kind = 'Model' if self.model_lookup else 'Machine Type' if brand == 'Lenovo' else 'System ID'
+                self.board.setText(f'{kind}  {target.split("_")[-1].upper()}')
+                self.board.show()
+            self.models.setText(model or identity.model or f'{brand} firmware catalog')
+            title = _label('Choose a BIOS version', 'section')
+            action = 'save a copy' if self.model_lookup else 'prepare it for extraction'
+            description = (f'Check the official {brand} catalog for this device. '
+                           f'Select a release and click Download Now to {action}.')
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        intro.addWidget(title)
+        explanation = _label(description, 'explain', True)
+        explanation.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        intro.addWidget(explanation)
+        self.show_versions = QPushButton('Show versions')
+        self.show_versions.setObjectName('showVersions')
+        self.show_versions.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.show_versions.setAutoDefault(False)
+        self.show_versions.setMinimumWidth(180)
+        self.show_versions.clicked.connect(self._open_catalog)
+        intro.addWidget(self.show_versions, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.show_versions.setVisible(identity is not None)
+        intro.addStretch()
+        note = 'You can still use a local file.' if identity is None else 'Download only  ·  No flashing'
+        self.intro_note = _label(note, 'subtle', True)
+        self.outer.addWidget(self.intro_note)
+        if identity is not None:
+            self.timer.start()
+
+    def _open_catalog(self):
+        if self.phase != 'idle' or not self.isEnabled() or self.stop.is_set():
+            return
+        if not self.still_current():
+            self.reject()
+            return
+        self.intro.hide()
+        self.intro_note.hide()
+        self.catalog.show()
+        self.lookup()
+
+    def _cancel_transfer(self):
+        if self.phase != 'downloading':
+            return
+        self.cancel()
+        # A cancelled thread keeps its own event and queue. Never consume its result on retry.
+        self.stop = Event()
+        self.queue = SimpleQueue()
+        self.bar.hide()
+        self._restore_selection()
+        self.message('Download cancelled. The previous selection is unchanged.')
+        self.timer.start()
+
+    def reject(self):
+        self.cancel()
+        self.invalidated.emit()

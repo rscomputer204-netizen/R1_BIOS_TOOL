@@ -9433,15 +9433,14 @@ class BiosServiceTool(QMainWindow):
 
         target_size = os.path.getsize(self.current_bios_file)
         
-        # Detect brand of target BIOS
-        target_brand = "Unknown"
+        # Use the same complete target image as the initial brand scan. Firmware
+        # identity records can be beyond the first 2 MiB, including near the end.
         try:
             with open(self.current_bios_file, "rb") as tf:
-                t_content = tf.read(min(target_size, 0x200000))
-            from dmi_extractor import DMIExtractor
-            target_brand = DMIExtractor.detect_brand(t_content, file_path=self.current_bios_file)
-        except Exception:
-            pass
+                target_brand = DMIExtractor.detect_brand(tf.read())
+        except (OSError, ValueError, MemoryError) as error:
+            QMessageBox.warning(self, "Target BIOS", f"Unable to verify the target BIOS: {error}")
+            return
 
         mismatch_reasons = []
         if prof_size and target_size != prof_size:
@@ -9450,7 +9449,9 @@ class BiosServiceTool(QMainWindow):
                 f"but target BIOS is {target_size:,} bytes ({target_size/(1024*1024):.1f} MB)"
             )
 
-        if prof_brand != "Unknown" and target_brand != "Unknown" and prof_brand.lower() != target_brand.lower():
+        if target_brand == "Unknown":
+            mismatch_reasons.append("• The target BIOS brand could not be verified from firmware data.")
+        elif prof_brand != "Unknown" and prof_brand.lower() != target_brand.lower():
             mismatch_reasons.append(
                 f"• Brand Mismatch: Profile is from '{prof_brand}', but target BIOS is detected as '{target_brand}'"
             )
@@ -9502,9 +9503,10 @@ class BiosServiceTool(QMainWindow):
                         loaded_regions[fk] = fv.get("region")
 
         if hasattr(self, 'dmi_lbl_brand'):
-            self._populate_dmi_panel(prof_brand, details=loaded_details, offsets=loaded_offsets, regions=loaded_regions)
+            # Staging a profile does not change the identity of the target BIOS.
+            self._populate_dmi_panel(target_brand, details=loaded_details, offsets=loaded_offsets, regions=loaded_regions)
             self._refresh_save_dmi_state()
-            self._update_brand_tools(prof_brand)
+            self._update_brand_tools(target_brand)
 
         self.log_to_terminal(
             f"[SUCCESS] DMI Profile Loaded & Verified: <font color='#ffd600'><b>{os.path.basename(file_path)}</b></font> "
@@ -10049,7 +10051,7 @@ class BiosServiceTool(QMainWindow):
                 self.log_to_terminal("[INFO] Scanning firmware signatures & brand detection...")
                 
                 from dmi_extractor import DMIExtractor
-                brand = DMIExtractor.detect_brand(raw_data, file_path=file_path)
+                brand = DMIExtractor.detect_brand(raw_data)
                 
                 self.log_to_terminal(f"[INFO] Auto-Detected Brand: {brand}")
                 self.overlay_log_signal.emit(f"Brand: {brand}")

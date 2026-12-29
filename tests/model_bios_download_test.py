@@ -178,6 +178,50 @@ class DownloadAndCache(unittest.TestCase):
         return library.prepare_download(target, board, names, rows[0], lambda: False, lambda p: None,
                                         brand=target.brand)
 
+    def test_rg_pane_model_downloads_remain_save_only(self):
+        app = QApplication.instance() or QApplication([])
+        owner = QWidget()
+        self.addCleanup(owner.close)
+        owner._bios_available = lambda brand: owner._bios_dmi_source[1]['Brand'] == brand
+
+        def wait(ready):
+            deadline = time.monotonic() + 5
+            while not ready():
+                self.assertLess(time.monotonic(), deadline, 'Timed out waiting for BIOS package')
+                QTest.qWait(10)
+
+        for info, provider, catalog, payload in (
+            (ACER, acer, self.catalog, ARCHIVE),
+            (ASUS, asus, asus.parse_catalog(asus.from_dmi(ASUS), asus_page(asus_file())), WIN),
+        ):
+            brand = info['Brand']
+            with self.subTest(brand=brand), patch.object(provider, 'search', return_value=catalog) as lookup:
+                owner._bios_dmi_source = (object(), info)
+                self.source.reset_mock()
+                self.source.side_effect = lambda url: io.BytesIO(payload)
+                dialog = HpRgExtractorDialog(owner, '', brand=brand)
+                self.addCleanup(dialog.reject)
+                pane = dialog.library
+                lookup.assert_not_called()
+                pane.show_versions.click()
+                wait(lambda: pane.phase == 'ready')
+                pane.save.click()
+                wait(lambda: pane.phase == 'ready' and dialog._stop is None)
+                self.assertEqual(dialog.extract_btn.text(), 'SAVE COPY', dialog.status.text())
+                self.assertEqual(Path(dialog.selected_file).read_bytes(), payload)
+                self.assertTrue(pane.export.isHidden())
+                self.assertEqual(self.source.call_count, 1)
+                output = self.folder / brand
+                output.mkdir()
+                with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(output)):
+                    dialog.extract_btn.click()
+                    wait(lambda: dialog._stop is None)
+                self.assertFalse(dialog.result())
+                self.assertEqual((output / Path(dialog.selected_file).name).read_bytes(), payload)
+                self.assertEqual(self.source.call_count, 1)
+                dialog.reject()
+                app.processEvents()
+
     def test_acer_cache_no_overwrite_or_network_on_preload(self):
         pending = self.prepare()
         self.assertIsNone(library.saved_selection(self.target, brand='Acer'))

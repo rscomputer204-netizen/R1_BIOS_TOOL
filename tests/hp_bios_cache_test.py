@@ -122,6 +122,93 @@ class LibraryChecks:
         self.assertTrue(dialog.auto_btn.isEnabled())
         return dialog
 
+    def open_rg_catalog(self):
+        dialog = self.extractor()
+        pane = dialog.library
+        self.assertEqual(pane.phase, 'idle')
+        self.search.assert_not_called()
+        self.request.assert_not_called()
+        if dialog._tabs is not None:
+            dialog._tabs.setCurrentWidget(pane)
+        pane.show_versions.click()
+        self.wait(lambda: pane.phase != 'loading')
+        self.assertEqual(pane.phase, 'ready', pane.status.text())
+        return dialog, pane
+
+    def test_rg_pane_delivers_exact_selection_without_fetching_again(self):
+        chosen = self.older
+        if self.brand == 'Lenovo':
+            chosen = self.current
+            self.search.return_value = self.board, [self.catalog_model], [chosen]
+        dialog, pane = self.open_rg_catalog()
+        pane.filter.setText(chosen.version)
+        self.assertEqual(pane.packages[pane.table.currentRow()], chosen)
+        self.assertFalse(dialog.extract_btn.isEnabled())
+        pane.save.click()
+        self.assertFalse(dialog.auto_btn.isEnabled())
+        self.assertFalse(dialog.acceptDrops())
+        self.wait(lambda: pane.phase == 'ready' and dialog._stop is None)
+        self.assertEqual(dialog.auto_package, chosen, dialog.status.text())
+        self.assertEqual(Path(dialog.selected_file).name, getattr(chosen, 'filename', chosen.number + '.exe'))
+        self.assertIs(dialog.auto_source, self.target._bios_dmi_source)
+        self.assertEqual(self.search.call_count, 1)
+        self.assertEqual(self.request.call_count, 1)
+        self.assertEqual(self.publisher.call_count, 2)
+        self.assertTrue(dialog.extract_btn.isEnabled())
+        self.assertFalse(dialog.result())
+        if dialog._tabs is not None:
+            self.assertIsNot(dialog._tabs.currentWidget(), pane)
+        self.assertEqual(cache.saved_selection(pane.identity, brand=self.brand)[1], chosen)
+        prepared = Path(dialog.selected_file)
+        dialog.reject()
+        self.assertFalse(prepared.exists())
+        self.assertFalse(pane.timer.isActive())
+
+    def test_rg_pane_cancel_keeps_local_file_and_retry_uses_a_new_queue(self):
+        dialog, pane = self.open_rg_catalog()
+        local = self.folder / 'manual.exe'
+        local.write_bytes(b'local sample')
+        dialog.drop_zone.file_dropped.emit(str(local))
+        pane.timer.stop()
+        old_queue, old_stop = pane.queue, pane.stop
+        pane.save.click()
+        dialog.accept()
+        self.assertFalse(dialog.result())
+        self.assertFalse(dialog.extract_btn.isEnabled())
+        kind, pending = old_queue.get(timeout=5)
+        while kind == 'percent':
+            kind, pending = old_queue.get(timeout=5)
+        self.assertEqual(kind, 'prepared', str(pending))
+        old_queue.put((kind, pending))
+        pane.close_button.click()
+        self.assertTrue(old_stop.is_set())
+        self.assertFalse(Path(pending.staging.name).exists())
+        self.assertIsNot(old_queue, pane.queue)
+        self.assertIsNone(cache.saved_selection(pane.identity, brand=self.brand))
+        self.assertEqual(dialog.selected_file, str(local))
+        self.assertTrue(dialog.extract_btn.isEnabled())
+        self.assertTrue(dialog.acceptDrops())
+        pane.save.click()
+        self.wait(lambda: pane.phase == 'ready' and dialog._stop is None)
+        self.assertEqual(dialog.auto_package, self.current)
+        self.assertEqual(local.read_bytes(), b'local sample')
+
+    def test_rg_pane_discards_pending_release_after_target_switch(self):
+        dialog, pane = self.open_rg_catalog()
+        pane.timer.stop()
+        pane.save.click()
+        kind, pending = pane.queue.get(timeout=5)
+        while kind == 'percent':
+            kind, pending = pane.queue.get(timeout=5)
+        self.assertEqual(kind, 'prepared', str(pending))
+        pane.queue.put((kind, pending))
+        self.target.select()  # Even another backup of the same model is a new source.
+        pane.poll()
+        self.assertTrue(pane.stop.is_set())
+        self.assertIsNone(dialog.selected_file)
+        self.assertFalse(Path(pending.staging.name).exists())
+        self.assertIsNone(cache.saved_selection(pane.identity, brand=self.brand))
+
     def test_empty_stays_empty_without_network(self):
         dialog = self.extractor()
         self.assertIsNone(dialog.selected_file)

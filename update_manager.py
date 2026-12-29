@@ -75,6 +75,24 @@ def is_newer_version(remote_ver, current_ver):
         return str(remote_ver) > str(current_ver)
 
 
+CONNECTING_STATUS = "Connecting to server..."
+
+
+def _update_error(error):
+    """Show useful network failures without printing a raw request URL in the dialog."""
+    if isinstance(error, requests.exceptions.SSLError):
+        return "Secure connection failed. Check the system clock and certificate settings."
+    if isinstance(error, requests.exceptions.Timeout):
+        return "Server timed out. Try again."
+    if isinstance(error, requests.exceptions.ConnectionError):
+        return "Cannot reach the server. Check your internet connection."
+    if isinstance(error, requests.exceptions.RequestException):
+        if error.response is not None:
+            return f"Server returned HTTP {error.response.status_code}"
+        return "Update request failed. Try again."
+    return str(error)
+
+
 class UpdateCheckWorker(QThread):
     """Checks GitHub for version.json in background thread with instant real-time API."""
     check_finished = pyqtSignal(bool, dict, str)
@@ -117,7 +135,7 @@ class UpdateCheckWorker(QThread):
             else:
                 self.check_finished.emit(False, {}, f"Server returned HTTP {res.status_code}")
         except Exception as e:
-            self.check_finished.emit(False, {}, str(e))
+            self.check_finished.emit(False, {}, _update_error(e))
 
 
 class UpdateDownloadWorker(QThread):
@@ -138,7 +156,7 @@ class UpdateDownloadWorker(QThread):
 
             local_zip = os.path.join(cache_dir, "update.zip")
 
-            self.progress.emit(5, "Connecting to GitHub server...")
+            self.progress.emit(5, CONNECTING_STATUS)
 
             # GitHub blob URL fix
             url = self.download_url
@@ -183,7 +201,7 @@ class UpdateDownloadWorker(QThread):
             self.progress.emit(100, "Update package ready!")
             self.completed.emit(True, "Update ready")
         except Exception as e:
-            self.completed.emit(False, str(e))
+            self.completed.emit(False, _update_error(e))
 
 
 class UpdateDialog(QDialog):
@@ -268,7 +286,7 @@ class UpdateDialog(QDialog):
         layout.addWidget(sep)
 
         # Status text
-        self.status_lbl = QLabel("Connecting to GitHub server...")
+        self.status_lbl = QLabel(CONNECTING_STATUS)
         self.status_lbl.setStyleSheet("color: #58a6ff; font-size: 12px; font-weight: bold;")
         self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.status_lbl)
@@ -330,7 +348,7 @@ class UpdateDialog(QDialog):
         layout.addLayout(self.btn_layout)
 
     def start_check(self):
-        self.status_lbl.setText("Checking for updates on GitHub...")
+        self.status_lbl.setText("Checking for updates...")
         self.status_lbl.setStyleSheet("color: #58a6ff; font-size: 12px; font-weight: bold;")
         self.progress_bar.setRange(0, 0)
         self.progress_bar.show()
@@ -374,7 +392,7 @@ class UpdateDialog(QDialog):
 
         self.btn_action.setEnabled(False)
         self.btn_close.setEnabled(False)
-        self.status_lbl.setText("Starting download...")
+        self.status_lbl.setText(CONNECTING_STATUS)
         self.status_lbl.setStyleSheet("color: #58a6ff; font-size: 12px; font-weight: bold;")
 
         self.progress_bar.setRange(0, 100)

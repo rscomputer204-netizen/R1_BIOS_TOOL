@@ -540,30 +540,121 @@ class HpRgExtractorDialog(ExtractorDropDialog):
     """Local EXE, saved library selection or an explicitly requested latest OEM release."""
 
     def __init__(self, parent, initial_dir, *, brand='HP'):
-        from hp_bios_cache import SUPPORTED_BRANDS
         from hp_bios_download import provider_for
+        from hp_bios_dialog import BiosLibraryPane
 
         self.brand = brand
         self.model_download = brand in ('ASUS', 'Acer')
         self.provider = provider_for(brand)
-        use_library = brand in SUPPORTED_BRANDS
+        self._library_source = parent._bios_dmi_source if parent._bios_available(brand) else None
+        self._library_busy = False
+        self._tabs = None
+        identity = None
+        model = ''
+        error = ''
+        if self._library_source is not None:
+            info = self._library_source[1]
+            try:
+                identity = self.provider.from_dmi(info)
+                model = (info.get('Details') or {}).get('System Model')
+                if not isinstance(model, str) or model.strip().upper() in ('N/A', 'UNKNOWN', '?'):
+                    model = ''
+            except ValueError as exc:
+                error = str(exc)
         self._stop = None
         self.auto_source = None
         self.auto_workspace = None
         self.auto_package = None
         self._saved_summary = ''
+        self._identity_error = error
         title = f'{brand.upper()} BIOS PACKAGE' if self.model_download else 'BIOS RG .EXE EXTRACTOR'
-        super().__init__(title=title,
-                         subtitle=(f'Use your saved {brand} BIOS, load the latest or choose a local file.' if use_library
-                                   else f'Choose the latest BIOS from {brand} or use a local update package.'),
+        subtitle = ('Choose a version in the library, load the latest or use a local file.'
+                    if identity else 'Select a local package or run Extract DMI to use the library.')
+        super().__init__(title=title, subtitle=subtitle,
                          accepted_exts=['.exe'], initial_dir=initial_dir, parent=parent)
+        self.library = BiosLibraryPane(self, identity, self._library_current, brand=brand,
+                                       model=model, error=error)
+        self.library.downloading.connect(self._library_transfer)
+        self.library.package_saved.connect(self._use_library_package)
+        self.library.invalidated.connect(self.reject)
+        self._arrange_sources()
         self._timer = QTimer(self)
         self._timer.setInterval(80)
         self._timer.timeout.connect(self._poll)
         self.finished.connect(self._finished)
         self._idle()
-        if use_library and self.auto_btn.isEnabled():
+        if self.auto_btn.isEnabled():
             self._start_load(preload=True)
+
+    def _arrange_sources(self):
+        from PySide6.QtWidgets import QBoxLayout, QTabWidget
+
+        screen = self.screen().availableGeometry()
+        outer = self.layout()
+        card = outer.itemAt(0).widget()
+        outer.setSpacing(14)
+        if screen.height() < 620:
+            outer.setContentsMargins(12, 12, 12, 12)
+            card.layout().setContentsMargins(20, 16, 20, 16)
+            card.layout().setSpacing(9)
+            self.auto_btn.setMinimumHeight(64)
+            self.drop_zone.setMinimumHeight(90)
+        if screen.width() >= 940:
+            outer.setDirection(QBoxLayout.Direction.LeftToRight)
+            outer.insertWidget(0, self.library, 5)
+            outer.setStretch(1, 4)
+            width = 1140
+        else:
+            # Keep both sources reachable on small or heavily scaled displays.
+            outer.removeWidget(card)
+            self._tabs = QTabWidget()
+            self._tabs.setStyleSheet(
+                'QTabWidget::pane { border: none; }'
+                'QTabBar::tab { background: #19283b; color: #bfd1de; padding: 8px 18px; }'
+                'QTabBar::tab:selected { background: #164650; color: #93f8e5; }')
+            self._tabs.addTab(self.library, 'Download BIOS')
+            self._tabs.addTab(card, 'BIOS package' if self.model_download else 'Extractor')
+            self._tabs.setCurrentIndex(1)
+            outer.addWidget(self._tabs)
+            width = 665
+        self.resize(min(width, screen.width() - 16), min(580, screen.height() - 16))
+
+    def _library_current(self):
+        win = self.parent()
+        return (self._library_source is not None and win._bios_dmi_source is self._library_source
+                and win._bios_available(self.brand))
+
+    def _library_transfer(self, busy):
+        # Only one source may replace the selected package at a time.
+        self._library_busy = busy
+        if busy:
+            self._auto_was_enabled = self.auto_btn.isEnabled()
+        self.auto_btn.setEnabled(not busy and self._auto_was_enabled and self._library_current())
+        self.drop_zone.setEnabled(not busy)
+        self.file_lbl.setEnabled(not busy)
+        self.setAcceptDrops(not busy)
+        ready = not busy and bool(self.selected_file)
+        self.extract_btn.setEnabled(ready)
+        self._apply_extract_btn_style(ready)
+
+    def _use_library_package(self, board, package):
+        if not self._library_current():
+            self.reject()
+            return
+        # Pin the published selection, not the newest release or another cache entry.
+        self.auto_btn.setEnabled(True)
+        self._start_load(selection=(board, package))
+
+    def keyPressEvent(self, event):
+        # Return in a filter must not trigger the extractor's default button.
+        widget = self.focusWidget()
+        if (event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return) and widget is not None
+                and self.library.isAncestorOf(widget)):
+            if isinstance(widget, QPushButton):
+                widget.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _add_source_options(self, layout):
         self.drop_zone.setMinimumHeight(116)
@@ -629,15 +720,17 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         self.status.setText(text)
 
     def _idle(self):
-        available = self.parent()._bios_available(self.brand)
+        available = self._library_current()
         self.auto_btn.setEnabled(available)
         self.auto_btn.setText('AUTO LOAD LATEST')
         self.auto_btn.setIcon(self._download_icon)
-        if self._saved_summary and self._current():
+        if available and self._identity_error:
+            self._message(self._identity_error, '#ffad91')
+        elif self._saved_summary and self._current():
             self._message(self._saved_summary, '#63e7bd')
         else:
             self._message(f'Downloads and verifies the latest official {self.brand} BIOS.' if available else
-                          f'Run Extract DMI on the current {self.brand} dump to enable Auto Load.')
+                          'Auto Load requires valid DMI information for this backup.')
 
     def _current(self):
         win = self.parent()
@@ -648,6 +741,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             self._stop.set()
             self._stop = None
             self._timer.stop()
+            self.library.setEnabled(True)
             self._messages = None
             self.bar.hide()
             self.auto_btn.setText('AUTO LOAD LATEST')
@@ -656,6 +750,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             self._apply_extract_btn_style(bool(self.selected_file))
 
     def _finished(self, result):
+        self.library.cancel()
         self._stop_job()
         if result != QDialog.Accepted and self.auto_workspace:
             self.auto_workspace.cleanup()
@@ -668,18 +763,21 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             return
         self._start_load()
 
-    def _start_load(self, *, preload=False):
-        win = self.parent()
+    def _start_load(self, *, preload=False, selection=None):
+        if self._library_busy or self._stop is not None:
+            return
         if self.auto_workspace and not self._current():
             self._message('Target changed. Reopen the extractor.', '#ffad91')
             return
-        if not win._bios_available(self.brand):
+        if not self._library_current() or self.library.identity is None:
             self._idle()
             return
-        source = win._bios_dmi_source
-        saved = None
+        source = self._library_source
+        saved = selection
         try:
             identity = self.provider.from_dmi(source[1])
+            if identity != self.library.identity:
+                raise ValueError('Target changed. Reopen the extractor.')
             if preload:
                 from hp_bios_cache import saved_selection
                 saved = saved_selection(identity, brand=self.brand)
@@ -690,13 +788,14 @@ class HpRgExtractorDialog(ExtractorDropDialog):
                 self._message(str(error), '#ffad91')
             return
         self.auto_source = source
+        self.library.setEnabled(False)
         self._messages = SimpleQueue()
         self._stop = Event()
         self.auto_btn.setIcon(QIcon())
         self.auto_btn.setText('STOP AUTO LOAD')
         self.extract_btn.setEnabled(False)
         self._apply_extract_btn_style(False)
-        self._message(f'Verifying your saved {self.brand} BIOS…' if preload else f'Checking the {self.brand} catalog…')
+        self._message(f'Checking your saved {self.brand} BIOS…' if saved else f'Checking the {self.brand} catalog…')
         self.bar.setRange(0, 0)
         self.bar.show()
         self._timer.start()
@@ -741,6 +840,8 @@ class HpRgExtractorDialog(ExtractorDropDialog):
                 self.auto_workspace = workspace
                 self.auto_package = package
                 super()._on_file_received(str(path))
+                if self._tabs is not None:
+                    self._tabs.setCurrentIndex(1)
                 if self.model_download:
                     self.extract_btn.setText('SAVE COPY')
                     self.extract_btn.setToolTip('Copy the original package without executing it.')
@@ -768,7 +869,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
                 self._message(f'{self.brand} {board}  ·  {package.version or package.number}\nVerified  ·  {package.date}', '#63e7bd')
 
     def _on_file_received(self, path):
-        if not path or not os.path.isfile(path):
+        if self._library_busy or not path or not os.path.isfile(path):
             return
         if self.auto_workspace and os.path.normcase(os.path.abspath(path)) == os.path.normcase(self.selected_file):
             return
@@ -788,7 +889,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         super()._on_file_received(path)
 
     def accept(self):
-        if self._stop is not None or not self.selected_file:
+        if self._library_busy or self._stop is not None or not self.selected_file:
             return
         if self.auto_workspace and (not self._current() or not os.path.isfile(self.selected_file)):
             self.extract_btn.setEnabled(False)
@@ -803,6 +904,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
                 return
             source, package = Path(self.selected_file), self.auto_package
             self._stop = stop = Event()
+            self.library.setEnabled(False)
             self._messages = messages = SimpleQueue()
             self.extract_btn.setEnabled(False)
             self.auto_btn.setEnabled(True)

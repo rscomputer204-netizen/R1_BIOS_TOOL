@@ -47,7 +47,8 @@ class DMIExtractor:
         "ASUS": [b"ASUSTeK", b"ASUS", b"ROG", b"TUF", b"ZenBook", b"Vivobook"],
         "Acer": [b"Acer", b"Aspire", b"TravelMate", b"Predator", b"Swift", b"Nitro", b"Packard Bell", b"Gateway", b"ConceptD", b"Extensa"],
         "Surface": [b"Surface_Laptop_", b"Surface_Go_", b"Surface_Pro_", b"Surface_Book_"],
-        "MSI": [b"MSI", b"Micro-Star", b"Stealth", b"Raider", b"Katana"]
+        "MSI": [b"MSI", b"Micro-Star", b"Stealth", b"Raider", b"Katana"],
+        "Apple": [b"Apple Inc.", b"Apple ROM"],
     }
 
     GENERIC_LABELS = [
@@ -174,11 +175,11 @@ class DMIExtractor:
 
     @staticmethod
     def detect_brand(content, file_path=None):
+        """Identify the vendor from firmware bytes alone.
+
+        Keep file_path for older callers, but never use a filename or directory
+        as evidence, even to break ties or classify partial dumps.
         """
-        Multi-signal brand detection with tiered scoring.
-        Higher scores = stronger evidence. Ties broken by specificity.
-        """
-        # A Surface-specific match outranks incidental XPS text and path hints.
         if surface_identity.is_surface(content):
             return surface_identity.BRAND
         brands_all = list(DMIExtractor.BRAND_SIGNATURES.keys())
@@ -236,7 +237,7 @@ class DMIExtractor:
             scores["MSI"] += 100
 
         # Apple Definitive Signatures
-        if b"Apple Inc." in content or b"Apple ROM" in content:
+        if any(marker in content for marker in DMIExtractor.BRAND_SIGNATURES["Apple"]):
             scores["Apple"] += 100
 
         # ── Fast Short-Circuit Check 1 ──────────────────────────────────────
@@ -248,30 +249,6 @@ class DMIExtractor:
             return top_brand
         if top_score >= 50 and (top_score - second_score >= 25):
             return top_brand
-
-        # ── Fast File Path Hint (prior to running heavy regexes) ─────────────
-        if file_path:
-            fp_lower = str(file_path).lower()
-            path_scores = {}
-            for kw in ["dell", "latitude", "inspiron", "optiplex", "vostro", "precision", "alienware", "xps"]:
-                if kw in fp_lower: path_scores["Dell"] = 60; break
-            for kw in ["asus", "zenbook", "vivobook", "rog", "tuf"]:
-                if kw in fp_lower: path_scores["ASUS"] = 60; break
-            for kw in ["hp", "hewlett", "elitebook", "probook", "zbook", "pavilion", "omen"]:
-                if kw in fp_lower: path_scores["HP"] = 60; break
-            for kw in ["lenovo", "thinkpad", "ideapad", "thinkcentre", "thinkbook", "legion", "yoga"]:
-                if kw in fp_lower: path_scores["Lenovo"] = 60; break
-            for kw in ["acer", "aspire", "predator", "travelmate", "nitro", "swift", "extensa"]:
-                if kw in fp_lower: path_scores["Acer"] = 60; break
-
-            if path_scores:
-                for b, s in path_scores.items():
-                    scores[b] += s
-                sorted_scores = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-                top_brand, top_score = sorted_scores[0]
-                second_brand, second_score = sorted_scores[1]
-                if top_score >= 60 and (top_score - second_score >= 20):
-                    return top_brand
 
         # ── TIER 2: Specific serial / model prefixes ───────────────────────────
         # Dell PPID (Motherboard Serial: CN0...)
@@ -345,35 +322,11 @@ class DMIExtractor:
         if b"$VPD$" in content or b"VPD DATA" in content:
             scores["Lenovo"] += 20
 
-        # ── TIER 8: File path / name fallback for partial dumps ────────────────
-        if file_path and max(scores.values()) == 0:
-            fp_lower = str(file_path).lower()
-            for kw in ["dell", "latitude", "inspiron", "optiplex", "vostro", "precision", "alienware"]:
-                if kw in fp_lower:
-                    scores["Dell"] += 40
-                    break
-            for kw in ["asus", "zenbook", "vivobook", "rog"]:
-                if kw in fp_lower:
-                    scores["ASUS"] += 40
-                    break
-            for kw in ["hp", "hewlett", "elitebook", "probook", "pavilion", "omen"]:
-                if kw in fp_lower:
-                    scores["HP"] += 40
-                    break
-            for kw in ["acer", "aspire", "predator", "travelmate", "nitro"]:
-                if kw in fp_lower:
-                    scores["Acer"] += 40
-                    break
-            for kw in ["lenovo", "thinkpad", "ideapad", "thinkcentre"]:
-                if kw in fp_lower:
-                    scores["Lenovo"] += 40
-                    break
-
-        # ── Pick winner ────────────────────────────────────────────────────────
-        best_brand = max(scores, key=scores.get)
-        if scores[best_brand] > 0:
-            return best_brand
-        return "Unknown"
+        # Ambiguous evidence must not silently select the first registered OEM.
+        best_brand, highest = max(scores.items(), key=lambda item: item[1])
+        if highest == 0 or sum(value == highest for value in scores.values()) != 1:
+            return "Unknown"
+        return best_brand
 
     @staticmethod
     def detect_platform(content: bytes, regions: dict = None) -> str:
@@ -1059,7 +1012,7 @@ class DMIExtractor:
                 content = f.read()
 
             if log_cb: log_cb("[INFO] Analyzing Brand...")
-            brand = DMIExtractor.detect_brand(content, file_path=bios_path)
+            brand = DMIExtractor.detect_brand(content)
             results["Brand"] = brand
             if brand == surface_identity.BRAND:
                 identity = surface_identity.identify(content)
