@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 import firmware_merge as firmware
+from spi_identity import suggest_order
 
 
 _STYLE = '''
@@ -530,6 +531,11 @@ class MergeDialog(QDialog):
                     parts.append(firmware.Part(role, path.name, offset, size, ''))
                     offset += size
                 self._show_layout(mode, parts)
+                suggested = suggest_order(inputs['primary'], inputs['secondary'])
+                if suggested and suggested != mode:
+                    first = 'Primary' if suggested == 'append' else 'Secondary'
+                    self._message(f'Intel flash map suggests {first} first. Check the order before merging.',
+                                  '#ffbb87')
                 self._merge_btn.setEnabled(True)
         except (OSError, ValueError) as error:
             self._message(str(error), '#ffbb87')

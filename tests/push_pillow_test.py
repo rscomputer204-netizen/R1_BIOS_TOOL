@@ -140,6 +140,40 @@ class PillowPackagingTests(unittest.TestCase):
                         with self.assertRaises(packaging.PackagingError):
                             packaging._verify_archive(bundle, self.dist, expected)
 
+    def test_frozen_probe_stages_spi_identity_and_rejects_its_omission(self):
+        # SPI identity is imported by the DMI reader used by the Boot Logo galleries.
+        # Require the actual source from the ZIP, even if the base EXE has an older copy.
+        module = 'spi_identity.py'
+        self.assertIn(module, packaging._LOGO_FILES)
+        expected = {'version': 'test', 'hashes': {}}
+        archive = self.folder / 'candidate.zip'
+        payload = {name: b'# test' for name in packaging._LOGO_FILES}
+        payload.update({'R1_BIOS_TOOL.exe': pe_image(), 'version.txt': b'test'})
+        payload[module] = (ROOT / module).read_bytes()
+
+        def write_archive():
+            manifest = {'version': 'test', 'pillow': expected, 'files': sorted(payload)}
+            with zipfile.ZipFile(archive, 'w') as bundle:
+                bundle.writestr('version.txt', 'test')
+                bundle.writestr('manifest.json', json.dumps(manifest))
+                for name, data in payload.items():
+                    bundle.writestr('payload/' + name, data)
+
+        def check_probe(home, version):
+            self.assertEqual((home / module).read_bytes(), payload[module])
+            self.assertEqual(version, 'test')
+
+        with patch.object(packaging, '_copy_runtime'), \
+             patch.object(packaging, '_run_probe', side_effect=check_probe) as probe:
+            write_archive()
+            packaging.verify_update(archive, self.dist, expected)
+            del payload[module]
+            write_archive()
+            with self.assertRaisesRegex(packaging.PackagingError, r'Missing client module: spi_identity\.py'):
+                packaging.verify_update(archive, self.dist, expected)
+            probe.assert_called_once()
+        self.assertFalse(list(self.folder.glob('r1-check-*')))
+
     def test_failed_frozen_check_preserves_release_and_cleans_scratch(self):
         destination = self.folder / 'update.zip'
         destination.write_bytes(b'previous ZIP')

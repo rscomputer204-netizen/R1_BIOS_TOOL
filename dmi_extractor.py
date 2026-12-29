@@ -3,6 +3,7 @@ import re
 import struct
 
 import surface_identity
+import spi_identity
 
 try:
     from hp_dmi_extractor import HPDMIExtractor as _HPDMIExtractor
@@ -217,7 +218,8 @@ class DMIExtractor:
             scores["Dell"] += 40
 
         # Lenovo Definitive Signatures
-        if b"LENOVO" in content or b"Lenovo Group" in content:
+        if (b"LENOVO" in content or b"Lenovo Group" in content
+                or (_LENOVO_TARGETED_AVAILABLE and _LenovoDMIExtractor.has_consumer_identity(content))):
             scores["Lenovo"] += 100
         elif b"ThinkPad" in content or b"IdeaPad" in content:
             scores["Lenovo"] += 60
@@ -389,6 +391,37 @@ class DMIExtractor:
             if b.startswith(b"$") or b.startswith(b"NVAR") or b.startswith(b"\xAA\x55"):
                 return False
             return True
+
+        if brand == 'Lenovo':
+            # A descriptor signature in code, an arbitrary text MAC or a different
+            # vendor's variables are not LAN evidence. Only report verified NVM.
+            mapping = spi_identity.descriptor(content[:4096], len(content))
+            bank = (mapping or {}).get('gbe')
+            if mapping is None:
+                if spi_identity.misplaced_descriptor(content) is not None:
+                    return []
+                for name, info in (regions or {}).items():
+                    if str(name).lower() not in ('gbe', 'gbe_region') or not isinstance(info, dict):
+                        continue
+                    start, size = info.get('offset'), info.get('size')
+                    if (type(start) is int and type(size) is int and start >= 0
+                            and size >= 4096 and start % 4096 == size % 4096 == 0
+                            and start + size <= len(content)):
+                        bank = start, start + size
+                    break
+            if not bank:
+                return []
+            start, end = bank
+            for offset in range(start, min(end, start + 8192), 4096):
+                mac = content[offset:offset + 6]
+                if is_valid_mac(mac) and DMIExtractor._is_valid_gbe_bank(content, offset):
+                    results.append({
+                        'mac': ':'.join(f'{value:02X}' for value in mac),
+                        'offset': f'0x{offset:X}', 'location': 'GbE', 'encoding': 'HEX',
+                        'type': 'secondary' if results else 'primary',
+                    })
+            # Two disagreeing checksummed banks are not a unique LAN identity.
+            return results if len({entry['mac'] for entry in results}) <= 1 else []
 
         # 1. Intel GbE Region Check (STRICT: Only when Flash Descriptor or regions defines GbE!)
         gbe_off = None
@@ -756,40 +789,25 @@ class DMIExtractor:
         Lenovo DMI extraction — Uses the dedicated LenovoDMIExtractor for VPD blocks,
         MTM / Product Number, ThinkPad/IdeaPad models, Serial Numbers, and Windows OEM Keys.
         """
-        if _LENOVO_TARGETED_AVAILABLE and bios_path:
-            if log_cb: log_cb("[Lenovo] Using dedicated Lenovo targeted extractor (lenovo_dmi_extractor)...")
-            lenovo_res = _LenovoDMIExtractor.extract(bios_path, log_cb=log_cb)
-            details = lenovo_res.get("Details", {})
-            offsets = lenovo_res.get("Offsets", {})
-            end_offsets = lenovo_res.get("EndOffsets", {})
-            lengths = lenovo_res.get("Lengths", {})
-            encodings = lenovo_res.get("Encodings", {})
-            if details:
-                for k, v in details.items():
-                    if v and k not in results["Details"]:
-                        results["Details"][k] = v
-                        if k in offsets: results["Offsets"][k] = offsets[k]
-                        if k in end_offsets: results["EndOffsets"][k] = end_offsets[k]
-                        if k in lengths: results["Lengths"][k] = lengths[k]
-                        if k in encodings: results["Encodings"][k] = encodings[k]
-                if "RawBlocks" in lenovo_res:
-                    results["RawBlocks"].update(lenovo_res["RawBlocks"])
-                if "AllOccurrences" in lenovo_res:
-                    if "AllOccurrences" not in results: results["AllOccurrences"] = {}
-                    results["AllOccurrences"].update(lenovo_res["AllOccurrences"])
-                if log_cb: log_cb(f"[Lenovo] Extraction complete: {len(details)} field(s) found.")
-                return
-
-        # Legacy fallback
-        sn_match = re.search(rb'1S[A-Z0-9]{10,}', content)
-        if sn_match:
-            results["Details"]["Serial Number"] = sn_match.group().decode('ascii')
-            results["Offsets"]["Serial Number"] = f"0x{sn_match.start():X}"
-        
-        uuid_match = re.search(rb'[A-F0-9]{32}', content)
-        if uuid_match:
-            results["Details"]["UUID"] = uuid_match.group().decode('ascii')
-            results["Offsets"]["UUID"] = f"0x{uuid_match.start():X}"
+        if not _LENOVO_TARGETED_AVAILABLE:
+            if log_cb:
+                log_cb('[Lenovo] Targeted reader unavailable. No identity guessed.')
+            return
+        # Use the same immutable image that determined the brand. Do not search
+        # neighbouring files, file names or unrelated hex strings for identity.
+        found = _LenovoDMIExtractor.extract(content, log_cb=log_cb)
+        for name in ('Details', 'Offsets', 'EndOffsets', 'Lengths', 'Encodings',
+                     'Regions', 'RelativeOffsets', 'RawBlocks', 'AllOccurrences'):
+            results.setdefault(name, {}).update(found.get(name, {}))
+        results['ReadOnlyFields'] = list(found.get('ReadOnlyFields', ()))
+        split = spi_identity.misplaced_descriptor(content)
+        if split is not None:
+            results['DescriptorOffset'] = split
+            if log_cb:
+                log_cb(f'[WARNING] Intel descriptor at 0x{split:X}. Check merge order: '
+                       'the chip with the descriptor should normally come first.')
+        if log_cb:
+            log_cb(f"[Lenovo] {len(found['Details'])} field(s) extracted.")
 
     @staticmethod
     def _extract_acer(content, results, bios_path=None, log_cb=None):
@@ -1042,9 +1060,8 @@ class DMIExtractor:
             
             time.sleep(0.01) # UI Breathe
 
-            # For MSI, unstructured labels must not refill missing or conflicting
-            # identity fields or report the address of the label as the value.
-            if brand != "MSI":
+            # Don't let generic string guesses override the structured readers.
+            if brand not in ('MSI', 'Lenovo'):
                 if log_cb: log_cb("[INFO] Parsing SMBIOS tables and UEFI NVRAM structures...")
                 DMIExtractor._parse_smbios_tables(content, results, brand=brand)
                 DMIExtractor._parse_uefi_nvram(content, results, brand=brand)
@@ -1087,7 +1104,9 @@ class DMIExtractor:
             plat_val = DMIExtractor.detect_platform(content, regions=regions)
             if plat_val and plat_val != "N/A":
                 results["Details"]["Platform"] = plat_val
-                if brand != "MSI":  # Inferred platform has no DmiVar payload address.
+                if brand == 'Lenovo':
+                    results.setdefault('ReadOnlyFields', []).append('Platform')
+                elif brand != 'MSI':
                     results["Offsets"]["Platform"] = "0x0"
                 results["Regions"]["Platform"] = "SYSTEM"
 
@@ -1177,6 +1196,8 @@ class DMIExtractor:
                 "Windows OEM Key", "Board ID",
             ]
             for field_name in occ_fields:
+                if brand == 'Lenovo':
+                    continue  # Do not promote copies in unrelated firmware data to DMI mirrors.
                 if brand == "MSI" and field_name in results["AllOccurrences"]:
                     continue  # Only named records are verified DMI mirrors.
                 val = results["Details"].get(field_name)

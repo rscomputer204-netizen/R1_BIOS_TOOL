@@ -5,11 +5,11 @@ Dedicated DMI and Vital Product Data (VPD) Extractor for Lenovo BIOS Firmware.
 Supports:
   1. Lenovo ThinkPad Series (T480, T490, T14, X1 Carbon, E490, P-series, etc.)
   2. Lenovo IdeaPad / Legion / Yoga Series (LCFC, Compal, Quanta, Wistron boards)
-  3. VPD / UVPD / LENV raw block extraction (RawBlocks["LENOVO_VPD"])
-  4. System Model detection (literal strings or verified BIOS family identifiers)
+  3. Legacy VPD raw block capture (RawBlocks["LENOVO_VPD"])
+  4. Separate system models and firmware-family hints
   5. Machine Type Model (MTM) / Product Number (10-character e.g. 20L6..., 81DE...)
   6. Authentic Serial Number extraction (1S barcode, proximity DMI table, or verified prefix)
-  7. Motherboard / System UUID (RFC 4122 binary table & ASCII formats)
+  7. System UUID (SMBIOS Type 1 or explicitly labelled text)
   8. Board Product / Part Number (SDK... WIN)
   9. Windows OEM Digital License Key (MSDM table & NVRAM store)
   10. Motherboard Tracking ID (Isolated from Serial Number to prevent user confusion)
@@ -19,6 +19,115 @@ import os
 import re
 import uuid
 from typing import Union
+
+
+# Manufacturer strings in Secure Boot certificate subjects are not product records.
+_MODEL = re.compile(
+    rb'(?<![a-z0-9])(?:ThinkPad|IdeaPad|Legion|Yoga|ThinkBook|ThinkCentre|Lenovo V\d{2})'
+    rb'[ \t]+[a-z0-9][a-z0-9 .+_-]{0,62}(?![a-z0-9])', re.I)
+_MTM = re.compile(rb'(?:20|21|8[0-3]|90)[A-Z0-9]{8}')
+_RELEASE = re.compile(rb'(?:[A-Z0-9]{2}CN\d{2}WW|[A-Z0-9]{3}(?:ET|KT|HT)\d{2}[A-Z])')
+_SERIAL = re.compile(rb'(?:GM|PF|MP|YD|PC|PW|R9|L3|8S|MJ|LR|VK|W4|HA|PH|PK|PL|YM|ZN|W8|1S|2S|AA|BA|CA)[A-Z0-9]{6}')
+_PLACEHOLDER = re.compile(rb'product|certificate|\b(?:setup|default|support|series|bios|unknown|sample)\b', re.I)
+
+
+def _real_model(value):
+    return (bool(_MODEL.fullmatch(value)) and not _PLACEHOLDER.search(value)
+            and any(48 <= b <= 57 for b in value))
+
+
+def _real_serial(value):
+    return (bool(re.fullmatch(rb'[A-Z0-9]{7,12}', value)) and not _RELEASE.fullmatch(value)
+            and not _MTM.fullmatch(value) and not value.isdigit() and not value.isalpha()
+            and len(set(value)) >= 4 and value not in (b'12345678', b'INVALID0', b'LENOVO00'))
+
+
+def _one(candidates):
+    """Accept equal mirrored copies but never choose a winner between different identities."""
+    selected = None
+    for value, position in candidates:
+        if selected and selected[0] != value:
+            return None
+        if selected is None:
+            selected = (value, position)
+    return selected
+
+
+def _bvdt_records(data):
+    # Insyde $BVDT$: fixed-width, NUL-padded BIOS and project fields.
+    # Ignore loose version strings in images, certificates and recovery filenames.
+    for match in re.finditer(rb'\$BVDT\$', data):
+        pos = match.start()
+        header = data[pos:pos + 65]
+        if len(header) < 65 or header[9] != 36 or header[13] != 36 or header[38] != 36 or header[64] != 36:
+            continue
+        bios = header[14:38].rstrip(b'\x00')
+        platform = header[39:64].rstrip(b'\x00')
+        if (re.fullmatch(rb'[A-Z0-9]{2}CN\d{2}WW', bios)
+                and re.fullmatch(rb'[A-Z0-9][A-Z0-9._-]{2,22}', platform)
+                and not platform.isdigit()):
+            yield bios.decode('ascii'), platform.decode('ascii'), pos
+
+
+def _type1_fields(data):
+    """Find bounded SMBIOS type 1 records naming LENOVO in the manufacturer slot."""
+    # A Lenovo manufacturer string must occur in the record's own string table.
+    # Look backwards only near actual vendor strings, not across all possible UUIDs.
+    visited = set()
+    for vendor in re.finditer(rb'LENOVO\x00', data, re.I):
+        start = max(0, vendor.start() - 256)
+        for marker in re.finditer(rb'\x01[\x19\x1a\x1b]', data[start:vendor.start()]):
+            pos = start + marker.start()
+            if pos in visited:
+                continue
+            visited.add(pos)
+            table = pos + data[pos + 1]
+            if table > vendor.start() or data[pos + 24] > 8:
+                continue
+            end = data.find(b'\0\0', table, min(len(data), table + 1024))
+            if end < vendor.end() - 1:
+                continue
+            values = data[table:end].split(b'\0')
+            if not 2 <= len(values) <= 32 or any(not re.fullmatch(rb'[ -~]{1,128}', s) for s in values):
+                continue
+            indices = list(data[pos + 4:pos + 8]) + list(data[pos + 25:table])
+            if max(indices) > len(values) or not indices[0] or not indices[1]:
+                continue
+            slots = [(b'', 0)]
+            cursor = table
+            for value in values:
+                slots.append((value, cursor))
+                cursor += len(value) + 1
+            if slots[indices[0]] != (vendor.group()[:-1], vendor.start()):
+                continue
+            product, version, serial = (slots[i] for i in indices[1:4])
+            model = next((field for field in (version, product) if _real_model(field[0])), None)
+            mtm = product if _MTM.fullmatch(product[0]) and not product[0].isdigit() else None
+            if not model and not mtm:
+                continue
+            fields = {}
+            if model:
+                fields['System Model'] = model
+            if mtm:
+                fields['MTM'] = mtm
+            if _real_serial(serial[0]):
+                fields['Serial Number'] = serial
+            binary_id = data[pos + 8:pos + 24]
+            if len(set(binary_id)) > 2:
+                fields['UUID'] = (binary_id, pos + 8)
+            yield fields
+
+
+def _write_field(result, name, value, position, encoding='ASCII'):
+    if encoding == 'BINARY':
+        text = str(uuid.UUID(bytes_le=value)).upper()
+    else:
+        text = value.decode('ascii')
+    result['Details'][name] = text
+    result['Offsets'][name] = f'0x{position:X}'
+    result['EndOffsets'][name] = f'0x{position + len(value):X}'
+    result['Lengths'][name] = len(value)
+    result['Encodings'][name] = encoding
 
 
 class LenovoDMIExtractor:
@@ -44,12 +153,18 @@ class LenovoDMIExtractor:
         "N3CET": "ThinkPad T14 Gen 4",
     }
 
-    # Standard Lenovo 2-character Serial Number prefixes (ThinkPad, IdeaPad, Legion, Yoga)
+    # Retained for callers that inspect Lenovo serial prefixes.
     LENOVO_SERIAL_PREFIXES = [
         b'PF', b'MP', b'YD', b'PC', b'PW', b'R9', b'L3', b'8S',
         b'MJ', b'LR', b'VK', b'W4', b'HA', b'PH', b'PK', b'PL',
         b'YM', b'ZN', b'1S', b'SN'
     ]
+
+    @staticmethod
+    def has_consumer_identity(data):
+        return (b'$BVDT$' in data and next(_bvdt_records(data), None) is not None
+                and (b'LENV' in data or 'EFI\\Lenovo\\BIOS'.encode('utf-16le') in data
+                     or b'LENOVO' in data or b'Lenovo' in data))
 
     @staticmethod
     def extract(bios_input: Union[str, bytes, bytearray], log_cb=None) -> dict:
@@ -107,242 +222,84 @@ class LenovoDMIExtractor:
                 }
                 _log(f"[Lenovo] Found VPD Vital Product Data Block @ 0x{vpd_off:X} (Size: {vpd_size}B)")
 
-        # ── 2. SYSTEM MODEL DETECTION (Scored Multi-Candidate) ─────────────
-        def _score_lenovo_model(s: str) -> float:
-            sc = 100.0
-            sl = s.lower()
-            if any(term in sl for term in ["product", "setup", "lenovo", "default"]):
-                sc -= 50.0
-            # Strong bonus for specific generation/model number (e.g. T480, X1 Carbon, 15ADA05, G2, Gen 8)
-            if re.search(r'\b(?:T|X|P|E|L)[0-9]{3}\b', s, re.IGNORECASE):
-                sc += 300.0
-            elif re.search(r'\b[0-9]{1,2}[A-Z]{3,6}[0-9]{1,3}\b', s, re.IGNORECASE):
-                sc += 250.0
-            elif re.search(r'\bGen\s+[0-9]\b', s, re.IGNORECASE):
-                sc += 200.0
-            elif re.search(r'\b[0-9]{1,2}\s+[A-Z0-9]+\b', s):
-                sc += 150.0
-            elif re.search(r'\b[0-9]{3,4}\b', s):
-                sc += 100.0
-            return sc
+        # Board firmware is not a chassis identity. These fields are display-only:
+        # never put their offsets in the editable DMI map or the serial mirror list.
+        releases = {(code, platform) for code, platform, _ in _bvdt_records(data)}
+        firmware_fields = {}
+        if len(releases) == 1:
+            code, platform = next(iter(releases))
+            firmware_fields = {'BIOS ID': code, 'Platform ID': platform}
+            _log(f'[Lenovo] Insyde firmware: {code} / {platform} (read-only).')
+        elif releases:
+            _log('[Lenovo] Conflicting BIOS records. Firmware identity not confirmed.')
 
-        model_candidates = []
-        for m in re.finditer(
-            rb'(ThinkPad\s+[A-Za-z0-9\s\-]+|IdeaPad\s+[A-Za-z0-9\s\-]+|Legion\s+[A-Za-z0-9\s\-]+|Yoga\s+[A-Za-z0-9\s\-]+|ThinkBook\s+[A-Za-z0-9\s\-]+)',
-            data, re.IGNORECASE
-        ):
-            raw = m.group(0).split(b'\x00')[0].strip()
-            s = raw.decode('ascii', errors='ignore').strip()
-            if len(s) >= 8 and not s.lower().startswith("thinkpad product ca"):
-                s = re.sub(r'[\r\n\t]+.*', '', s).strip()
-                model_candidates.append((s, m.start(), _score_lenovo_model(s)))
+        # Use actual type 1 slots first, then only bounded product, barcode and serial records.
+        rows = list(_type1_fields(data))
+        def from_table(field):
+            return _one(row[field] for row in rows if field in row)
 
-        model_off = None
-        if model_candidates:
-            model_candidates.sort(key=lambda x: x[2], reverse=True)
-            m_val, m_off, _ = model_candidates[0]
-            results["Details"]["System Model"] = m_val
-            results["Offsets"]["System Model"] = f"0x{m_off:X}"
-            results["EndOffsets"]["System Model"] = f"0x{m_off + len(m_val):X}"
-            results["Lengths"]["System Model"] = len(m_val)
-            results["Encodings"]["System Model"] = "ASCII"
-            model_off = m_off
-            _log(f"[Lenovo] System Model: {m_val} @ 0x{m_off:X}")
+        if rows:
+            model = from_table('System Model')
         else:
-            # Fallback: check ThinkPad BIOS release ID (e.g. N24ET, N27ET, R0YET)
-            for prefix, model_name in LenovoDMIExtractor.THINKPAD_BIOS_MAP.items():
-                if prefix.encode('ascii') in data:
-                    results["Details"]["System Model"] = model_name
-                    results["Offsets"]["System Model"] = "UNKNOWN"
-                    results["Lengths"]["System Model"] = len(model_name)
-                    results["Encodings"]["System Model"] = "ASCII"
-                    _log(f"[Lenovo] System Model (derived from BIOS ID {prefix}): {model_name}")
+            model = _one((match.group().rstrip(), match.start()) for match in _MODEL.finditer(data)
+                         if _real_model(match.group().rstrip())
+                         and data[match.end():match.end() + 1] in (b'', b'\0', b'\xff', b'\r', b'\n'))
+        if model:
+            _write_field(results, 'System Model', *model)
+
+        # The 1S barcode has its own explicit MTM and serial slots.
+        barcodes = {}
+        for match in re.finditer(rb'(?<![A-Z0-9])1S([A-Z0-9]{10})([A-Z0-9]{8})(?![A-Z0-9])', data):
+            if _MTM.fullmatch(match[1]) and _real_serial(match[2]):
+                barcodes.setdefault(match.group(), match.start())
+                if len(barcodes) > 1:
                     break
-
-        # ── 3. MACHINE TYPE MODEL (MTM) / PRODUCT NUMBER ───────────────────
-        # MTM pattern: ThinkPad (20..., 21...), IdeaPad/Legion (80..., 81..., 82..., 83..., 90...)
-        mtm_pattern = rb'\b(20[A-Z0-9]{8}|21[A-Z0-9]{8}|8[0-3][A-Z0-9]{8}|90[A-Z0-9]{8})\b'
-        mtm_val = None
-        mtm_off = None
-
-        # Proximity search near System Model first (guarantees real MTM over build timestamps)
-        if model_off is not None:
-            win_start = max(0, model_off - 1024)
-            win_end = min(file_len, model_off + 1024)
-            for m in re.finditer(mtm_pattern, data[win_start:win_end]):
-                cand_str = m.group(1).decode('ascii')
-                # Filter out pure-digit dates (e.g. 2025051000)
-                if cand_str.isdigit() and cand_str.startswith(('201', '202', '203')):
-                    continue
-                mtm_val = cand_str
-                mtm_off = win_start + m.start()
-                break
-
-        # Global search fallback
-        if not mtm_val:
-            for m in re.finditer(mtm_pattern, data):
-                cand_str = m.group(1).decode('ascii')
-                if cand_str.isdigit() and cand_str.startswith(('201', '202', '203')):
-                    continue
-                mtm_val = cand_str
-                mtm_off = m.start()
-                break
-
-        if mtm_val and mtm_off is not None:
-            results["Details"]["MTM"] = mtm_val
-            results["Details"]["Product Number"] = mtm_val
-            results["Offsets"]["MTM"] = f"0x{mtm_off:X}"
-            results["Offsets"]["Product Number"] = f"0x{mtm_off:X}"
-            results["EndOffsets"]["MTM"] = f"0x{mtm_off + len(mtm_val):X}"
-            results["EndOffsets"]["Product Number"] = f"0x{mtm_off + len(mtm_val):X}"
-            results["Lengths"]["MTM"] = len(mtm_val)
-            results["Lengths"]["Product Number"] = len(mtm_val)
-            results["Encodings"]["MTM"] = "ASCII"
-            results["Encodings"]["Product Number"] = "ASCII"
-            _log(f"[Lenovo] MTM / Product Number: {mtm_val} @ 0x{mtm_off:X}")
-
-        # ── 4. AUTHENTIC SERIAL NUMBER EXTRACTION ──────────────────────────
-        sn_val = None
-        sn_off = None
-
-        # Strategy 0: ThinkPad DMI Table Slot (Exact slot at Model + 0x43 or MTM + 0x86)
-        if model_off is not None:
-            for delta in (0x43, 0x44, 0x42, 0x45):
-                cand_pos = model_off + delta
-                if 0 <= cand_pos <= file_len - 8:
-                    cand_raw = data[cand_pos : cand_pos + 8]
-                    if re.match(rb'^[A-Z0-9]{8}$', cand_raw):
-                        cand_str = cand_raw.decode('ascii')
-                        b_before = data[cand_pos - 1] if cand_pos > 0 else 0
-                        b_after = data[cand_pos + 8] if cand_pos + 8 < file_len else 0
-                        if b_before in (0, 0xFF) and b_after in (0, 0xFF):
-                            sn_val = cand_str
-                            sn_off = cand_pos
-                            _log(f"[Lenovo] ThinkPad DMI Slot match (Model + 0x{delta:X}) @ 0x{sn_off:X} -> SN: {sn_val}")
-                            break
-
-        # Strategy A: Check 1S barcode format (1S + 10-char MTM + 8-char SN)
-        if not sn_val:
-            barcode_m = re.search(rb'1S([A-Z0-9]{10})([A-Z0-9]{8})\b', data)
-            if barcode_m:
-                full_bc = barcode_m.group(0).decode('ascii')
-                mtm_part = barcode_m.group(1).decode('ascii')
-                sn_part = barcode_m.group(2).decode('ascii')
-                sn_val = sn_part
-                sn_off = barcode_m.start() + 12
-                results["Details"]["Barcode"] = full_bc
-                results["Offsets"]["Barcode"] = f"0x{barcode_m.start():X}"
-                results["EndOffsets"]["Barcode"] = f"0x{barcode_m.start() + len(full_bc):X}"
-                results["Lengths"]["Barcode"] = len(full_bc)
-                results["Encodings"]["Barcode"] = "ASCII"
-                if "MTM" not in results["Details"]:
-                    results["Details"]["MTM"] = mtm_part
-                    results["Details"]["Product Number"] = mtm_part
-                    results["Offsets"]["MTM"] = f"0x{barcode_m.start() + 2:X}"
-                    results["Offsets"]["Product Number"] = f"0x{barcode_m.start() + 2:X}"
-                    results["Lengths"]["MTM"] = len(mtm_part)
-                    results["Lengths"]["Product Number"] = len(mtm_part)
-                    results["Encodings"]["MTM"] = "ASCII"
-                    results["Encodings"]["Product Number"] = "ASCII"
-                _log(f"[Lenovo] Found 1S Barcode @ 0x{barcode_m.start():X} -> SN: {sn_val}")
-
-        # Strategy B: Proximity DMI Block Search near MTM / System Model
-        pref_pattern = rb'\b(?:GM|PF|MP|YD|PC|PW|R9|L3|8S|MJ|LR|VK|W4|HA|PH|PK|PL|YM|ZN|W8|1S|2S|AA|BA|CA)[A-Z0-9]{6}\b'
-        anchor_off = mtm_off if mtm_off is not None else model_off
-
-        if not sn_val and anchor_off is not None:
-            win_start = max(0, anchor_off - 2048)
-            win_end = min(file_len, anchor_off + 2048)
-            prox_matches = list(re.finditer(pref_pattern, data[win_start:win_end]))
-            if prox_matches:
-                # Sort by distance to the DMI anchor (MTM or Model)
-                prox_matches.sort(key=lambda m: abs((win_start + m.start()) - anchor_off))
-                best = prox_matches[0]
-                sn_val = best.group(0).decode('ascii')
-                sn_off = win_start + best.start()
-                _log(f"[Lenovo] Proximity DMI match near MTM/Model @ 0x{sn_off:X} -> SN: {sn_val}")
+        barcode = next(iter(barcodes.items())) if len(barcodes) == 1 else None
+        mtm = from_table('MTM')
+        serial = from_table('Serial Number')
+        if not rows and not barcodes:
+            mtm = _one((m.group(), m.start()) for m in re.finditer(
+                rb'(?<![A-Za-z0-9])(?:20|21|8[0-3]|90)[A-Z0-9]{8}(?![A-Za-z0-9])', data)
+                if not m.group().isdigit() and not _RELEASE.fullmatch(m.group()))
+        if barcode:
+            code, start = barcode
+            if ((mtm and mtm[0] != code[2:12]) or (serial and serial[0] != code[12:])
+                    or (rows and any(k in r and not from_table(k) for r in rows for k in ('MTM', 'Serial Number')))):
+                _log('[Lenovo] Conflicting system / barcode identities; no barcode imported.')
             else:
-                # Fallback within anchor window: any 8-char alphanumeric surrounded by 0x00 or 0xFF
-                for m in re.finditer(rb'[A-Z0-9]{8}', data[win_start:win_end]):
-                    p = win_start + m.start()
-                    if p == mtm_off:
-                        continue
-                    b_bef = data[p - 1] if p > 0 else 0
-                    b_aft = data[p + 8] if p + 8 < file_len else 0
-                    if b_bef in (0, 0xFF) and b_aft in (0, 0xFF):
-                        cand_s = m.group(0).decode('ascii')
-                        if not cand_s.isdigit() and not cand_s.startswith(('201', '202', '203')):
-                            sn_val = cand_s
-                            sn_off = p
-                            _log(f"[Lenovo] Proximity slot match @ 0x{sn_off:X} -> SN: {sn_val}")
-                            break
+                _write_field(results, 'Barcode', code, start)
+                mtm = mtm or (code[2:12], start + 2)
+                serial = serial or (code[12:], start + 12)
+        if mtm:
+            for key in ('MTM', 'Product Number'):
+                _write_field(results, key, *mtm)
 
-        # Strategy C: Global Serial Number Search with Flash Padding (0x00 and 0xFF) Validation
-        if not sn_val:
-            scored_candidates = []
-            for sm in re.finditer(pref_pattern, data):
-                p = sm.start()
-                # Check byte boundary: byte before must be null, 0xFF, whitespace, newline, or punctuation
-                b_before = data[p - 1] if p > 0 else 0
-                b_after = data[p + 8] if p + 8 < file_len else 0
-                if b_before in (0, 0xFF, 0x20, 0x0A, 0x0D, ord(':'), ord('='), ord(','), ord('"'), ord('>')) and \
-                   b_after in (0, 0xFF, 0x20, 0x0A, 0x0D, ord(','), ord(';'), ord('"'), ord('<'), ord('\t')):
-                    cand_str = sm.group(0).decode('ascii')
-                    sc = 100.0
-                    # Bonus if near any occurrence of 'LENOVO'
-                    for lenovo_pos in [m.start() for m in re.finditer(rb'LENOVO', data)]:
-                        dist = abs(p - lenovo_pos)
-                        if dist < 4096:
-                            sc += max(0, 400.0 - (dist / 10.0))
-                            break
-                    # Bonus if clean 0x00 or 0xFF padding
-                    if b_before in (0, 0xFF) and b_after in (0, 0xFF):
-                        sc += 150.0
-                    scored_candidates.append((cand_str, p, sc))
-
-            if scored_candidates:
-                scored_candidates.sort(key=lambda x: x[2], reverse=True)
-                sn_val, sn_off, _ = scored_candidates[0]
-                _log(f"[Lenovo] Global scored match @ 0x{sn_off:X} -> SN: {sn_val}")
-
-        # Check standalone BIOS / ROM ID (e.g. N46ET25W)
-        rom_sn_m = re.search(rb'\b([A-Z0-9]{2,6}ET[0-9]{2}[A-Z])\s*\(', data)
-        rom_sn_val = None
-        rom_sn_off = None
-        if rom_sn_m:
-            rom_sn_val = rom_sn_m.group(1).decode('ascii')
-            rom_sn_off = rom_sn_m.start(1)
-            results["Details"]["BIOS ID"] = rom_sn_val
-            results["Offsets"]["BIOS ID"] = f"0x{rom_sn_off:X}"
-            results["EndOffsets"]["BIOS ID"] = f"0x{rom_sn_off + len(rom_sn_val):X}"
-            results["Lengths"]["BIOS ID"] = len(rom_sn_val)
-            results["Encodings"]["BIOS ID"] = "ASCII"
-            _log(f"[Lenovo] BIOS / Firmware ID: {rom_sn_val} @ 0x{rom_sn_off:X}")
-
-        # The authentic hardware Chassis Serial (e.g. GM0RXP9K, PF1503FD) ALWAYS takes precedence for the DMI Box
-        if sn_val and sn_off is not None:
-            results["Details"]["Serial Number"] = sn_val
-            results["Offsets"]["Serial Number"] = f"0x{sn_off:X}"
-            results["EndOffsets"]["Serial Number"] = f"0x{sn_off + len(sn_val):X}"
-            results["Lengths"]["Serial Number"] = len(sn_val)
-            results["Encodings"]["Serial Number"] = "ASCII"
-
-            results["Details"]["Chassis Serial"] = sn_val
-            results["Offsets"]["Chassis Serial"] = f"0x{sn_off:X}"
-            results["EndOffsets"]["Chassis Serial"] = f"0x{sn_off + len(sn_val):X}"
-            results["Lengths"]["Chassis Serial"] = len(sn_val)
-            results["Encodings"]["Chassis Serial"] = "ASCII"
-            _log(f"[Lenovo] Authentic Chassis Serial Number (DMI Box): {sn_val} @ 0x{sn_off:X}")
-        elif rom_sn_val and rom_sn_off is not None:
-            # Fallback only if no chassis serial exists anywhere in DMI
-            sn_val = rom_sn_val
-            sn_off = rom_sn_off
-            results["Details"]["Serial Number"] = sn_val
-            results["Offsets"]["Serial Number"] = f"0x{sn_off:X}"
-            results["EndOffsets"]["Serial Number"] = f"0x{sn_off + len(sn_val):X}"
-            results["Lengths"]["Serial Number"] = len(sn_val)
-            results["Encodings"]["Serial Number"] = "ASCII"
-            _log(f"[Lenovo] Serial Number fallback from ROM ID: {sn_val} @ 0x{sn_off:X}")
+        if not serial and not rows and not barcodes:
+            # Validated, explicitly named serial slots and the known ThinkPad model layout.
+            candidates = []
+            for m in re.finditer(rb'(?i)\b(?:System Serial Number|Serial Number|Chassis Serial|SerialNumber|S/N)'
+                                 rb'(?:[ \t]*[:=][ \t]*|\x00{1,2})([A-Z0-9]{7,12})(?![a-z0-9])', data):
+                if _real_serial(m[1]):
+                    candidates.append((m[1], m.start(1)))
+            if model and model[0].lower().startswith(b'thinkpad'):
+                for distance in (0x42, 0x43, 0x44, 0x45):
+                    position = model[1] + distance
+                    value = data[position:position + 8]
+                    if (len(value) == 8 and _real_serial(value)
+                            and data[position-1] in (0, 255) and data[position+8:position+9] in (b'\0', b'\xff')):
+                        candidates.append((value, position))
+            if not candidates and (model or mtm):
+                anchor = (mtm or model)[1]
+                for m in _SERIAL.finditer(data, max(0, anchor - 2048), min(file_len, anchor + 2048)):
+                    if (_real_serial(m.group()) and data[m.end():m.end() + 1] in (b'\x00', b'\xff')
+                            and (not m.start() or data[m.start() - 1] in (0, 255))):
+                        candidates.append((m.group(), m.start()))
+            serial = _one(candidates)
+        if serial:
+            for key in ('Serial Number', 'Chassis Serial'):
+                _write_field(results, key, *serial)
+        if not model or not serial:
+            _log('[Lenovo] Missing device fields are unconfirmed, not inferred from firmware names.')
 
         # ── 5. BOARD TRACKING ID / PART BARCODE (Isolated from Serial Number) ──
         # 13-digit tracking code (e.g. 3305146554645, 3556191310685) from manufacturing / MSDM block
@@ -356,83 +313,36 @@ class LenovoDMIExtractor:
             results["Encodings"]["Board Tracking ID"] = "ASCII"
             _log(f"[Lenovo] Board Tracking ID: {trk_val} @ 0x{trk_m.start():X}")
 
-        # ── 5b. UEFI BIOS VERSION & RELEASE DATE EXTRACTION ─────────────────
-        bios_v_m = re.search(rb'(?:RESERVE)?([A-Z0-9]{2,6}ET[0-9]{2}[A-Z])(?:\s*\(([^)]+)\))?', data)
-        if bios_v_m:
-            bios_id = bios_v_m.group(1).decode('ascii')
-            full_str = bios_v_m.group(0).decode('ascii', errors='ignore').replace('RESERVE', '').strip()
-            bios_off = bios_v_m.start(1)
-            results["Details"]["BIOS Version"] = full_str
-            results["Offsets"]["BIOS Version"] = f"0x{bios_off:X}"
-            results["EndOffsets"]["BIOS Version"] = f"0x{bios_off + len(full_str):X}"
-            results["Lengths"]["BIOS Version"] = len(full_str)
-            results["Encodings"]["BIOS Version"] = "ASCII"
+        if not releases:
+            release = _one((m[1], m.start(1)) for m in re.finditer(
+                rb'(?<![A-Z0-9])(?:RESERVE)?([A-Z0-9]{3}(?:ET|KT)\d{2}[A-Z])(?![A-Z0-9])', data))
+            if release:
+                code, pos = release
+                value = code.decode('ascii')
+                firmware_fields['BIOS ID'] = value
+                version = re.match(rb'\s*\(([0-9][0-9A-Za-z ._-]{0,27})\)', data[pos+len(code):pos+len(code)+34])
+                if version:
+                    firmware_fields['BIOS Version'] = version[1].decode('ascii')
+                date = re.search(rb'\b\d{2}/\d{2}/\d{4}\b', data[max(0, pos-64):pos+128])
+                if date:
+                    firmware_fields['BIOS Date'] = date.group().decode('ascii')
+                family = LenovoDMIExtractor.THINKPAD_BIOS_MAP.get(value[:5])
+                if family and not model:
+                    firmware_fields['Model family'] = family
+        results['Details'].update(firmware_fields)
+        results['ReadOnlyFields'] = list(firmware_fields)
 
-            results["Details"]["BIOS ID"] = bios_id
-            results["Offsets"]["BIOS ID"] = f"0x{bios_off:X}"
-            results["EndOffsets"]["BIOS ID"] = f"0x{bios_off + len(bios_id):X}"
-            results["Lengths"]["BIOS ID"] = len(bios_id)
-            results["Encodings"]["BIOS ID"] = "ASCII"
-            _log(f"[Lenovo] UEFI BIOS Version: {full_str} (ID: {bios_id}) @ 0x{bios_off:X}")
-
-            # Check if release date is nearby (+/- 128 bytes)
-            win_date = data[max(0, bios_off - 64) : min(file_len, bios_off + 128)]
-            date_m = re.search(rb'(\d{2}/\d{2}/\d{4})', win_date)
-            if date_m:
-                date_val = date_m.group(1).decode('ascii')
-                date_off = max(0, bios_off - 64) + date_m.start()
-                results["Details"]["BIOS Date"] = date_val
-                results["Offsets"]["BIOS Date"] = f"0x{date_off:X}"
-                results["EndOffsets"]["BIOS Date"] = f"0x{date_off + len(date_val):X}"
-                results["Lengths"]["BIOS Date"] = len(date_val)
-                results["Encodings"]["BIOS Date"] = "ASCII"
-                _log(f"[Lenovo] BIOS Release Date: {date_val} @ 0x{date_off:X}")
-
-        # ── 6. SYSTEM UUID EXTRACTION (RFC 4122 Binary & ASCII) ────────────
-        uuid_val = None
-        uuid_off = None
-        uuid_enc = "ASCII"
-
-        # Check ASCII standard 36-char UUID format first
-        u_ascii = re.search(rb'\b([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\b', data)
-        if u_ascii:
-            uuid_val = u_ascii.group(1).decode('ascii').upper()
-            uuid_off = u_ascii.start()
-            uuid_enc = "ASCII"
-
-        # Proximity binary UUID search in DMI block near Serial Number or MTM
-        if not uuid_val and (sn_off is not None or anchor_off is not None):
-            ref_off = sn_off if sn_off is not None else anchor_off
-            # In ThinkPads, UUID is typically within 128 bytes after the serial number entry
-            win_start = max(0, ref_off - 128)
-            win_end = min(file_len, ref_off + 256)
-            win_data = data[win_start:win_end]
-            for i in range(len(win_data) - 16):
-                raw16 = win_data[i : i + 16]
-                # Reject padding bytes and false sliding alignment
-                if b'\xff\xff' in raw16[:2] or b'\xff\xff' in raw16[-2:]:
-                    continue
-                if raw16[:4] == b'\x00\x00\x00\x00' or raw16[-4:] == b'\x00\x00\x00\x00':
-                    continue
-                if raw16 != b'\x00' * 16 and raw16 != b'\xff' * 16:
-                    try:
-                        cand_u = uuid.UUID(bytes_le=raw16)
-                        # Hardware UUIDs in SMBIOS/UEFI are RFC 4122 Version 1 (time-based) or Version 4 (random)
-                        if cand_u.variant == uuid.RFC_4122 and cand_u.version in (1, 4):
-                            uuid_val = str(cand_u).upper()
-                            uuid_off = win_start + i
-                            uuid_enc = "BINARY"
-                            break
-                    except Exception:
-                        pass
-
-        if uuid_val and uuid_off is not None:
-            results["Details"]["UUID"] = uuid_val
-            results["Offsets"]["UUID"] = f"0x{uuid_off:X}"
-            results["EndOffsets"]["UUID"] = f"0x{uuid_off + (16 if uuid_enc == 'BINARY' else len(uuid_val)):X}"
-            results["Lengths"]["UUID"] = 16 if uuid_enc == "BINARY" else len(uuid_val)
-            results["Encodings"]["UUID"] = uuid_enc
-            _log(f"[Lenovo] System UUID: {uuid_val} @ 0x{uuid_off:X} ({uuid_enc})")
+        # A valid UUID version alone does not distinguish a system ID from a firmware GUID.
+        if rows:
+            system_id = from_table('UUID')
+            if system_id:
+                _write_field(results, 'UUID', *system_id, encoding='BINARY')
+        else:
+            system_id = _one((m[1], m.start(1)) for m in re.finditer(
+                rb'(?i)\b(?:System[ _-]?)?UUID(?:[ \t]*[:=][ \t]*|\x00{1,2})'
+                rb'([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})(?![a-f0-9])', data))
+            if system_id and uuid.UUID(system_id[0].decode('ascii')).int not in (0, (1 << 128)-1):
+                _write_field(results, 'UUID', *system_id)
 
         # ── 7. BOARD PRODUCT / PART NUMBER ─────────────────────────────────
         sdk_m = re.search(rb'(SDK[A-Z0-9]{6,12}\s+WIN)', data)
@@ -504,33 +414,11 @@ class LenovoDMIExtractor:
             ("System Model", "Model"),
             ("Serial Number", "Serial"),
             ("MTM", "MTM"),
-            ("BIOS Version", "BIOS Version"),
-            ("BIOS ID", "BIOS ID"),
             ("Board Tracking ID", "Board Tracking ID"),
             ("UUID", "UUID"),
             ("Windows OEM Key", "Windows Key")
         ]:
             if fld in results["Details"]:
                 _record_all_instances(fld, results["Details"][fld], results["Offsets"].get(fld, ""), role_name)
-
-        # Cross-reference BIOS ID in Serial Number occurrences as secondary firmware ID
-        if "BIOS ID" in results["Details"]:
-            b_id = results["Details"]["BIOS ID"]
-            b_off = results["Offsets"].get("BIOS ID", "")
-            if "Serial Number" not in results["AllOccurrences"]:
-                results["AllOccurrences"]["Serial Number"] = []
-            if b_off and b_off.startswith("0x"):
-                b_off_int = int(b_off, 16)
-                # Avoid duplicates if it's already primary
-                if not any(occ.get("value") == b_id and occ.get("is_primary") for occ in results["AllOccurrences"]["Serial Number"]):
-                    results["AllOccurrences"]["Serial Number"].append({
-                        "value": b_id,
-                        "offset": b_off,
-                        "end_offset": f"0x{b_off_int + len(b_id):X}",
-                        "length": len(b_id),
-                        "encoding": "ASCII",
-                        "role": "BIOS Version / Firmware ID (ROM)",
-                        "is_primary": False
-                    })
 
         return results

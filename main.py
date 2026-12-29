@@ -6401,6 +6401,16 @@ class BiosServiceTool(QMainWindow):
                 self._dmi_dynamic_widgets.append(k_lbl)
                 _add_row(k_lbl, widget)
                 rows_added += 1
+            elif brand == 'Lenovo' and key_text in ('Model:', 'Serial No:', 'MAC Addr:'):
+                # Display-only: never copy this placeholder into serial links or profiles.
+                widget.hide()
+                label = self._create_dmi_key_label(key_text)
+                missing = self._create_dmi_value_label('Not confirmed')
+                missing.setStyleSheet('color: #96a9bd; background: transparent; border: none;')
+                missing.setToolTip('No reliable device record was found in this backup.')
+                self._dmi_dynamic_widgets.extend([label, missing])
+                _add_row(label, missing)
+                rows_added += 1
 
         # Skip keys already represented by core rows (or duplicate alias values)
         handled_keys = {"Brand"}
@@ -9361,6 +9371,9 @@ class BiosServiceTool(QMainWindow):
 
                     if isinstance(details, dict) and isinstance(offsets, dict) and isinstance(reg_map, dict):
                         for k, v in details.items():
+                            if k in info.get('ReadOnlyFields', ()):
+                                self.log_to_terminal(f'  - {k}: {v} (read only)')
+                                continue
                             off_str = offsets.get(k, "N/A")
                             reg_name = reg_map.get(k, "UNKNOWN")
                             enc_str = encodings.get(k, "")
@@ -9515,6 +9528,8 @@ class BiosServiceTool(QMainWindow):
         }
 
         for k, v in details.items():
+            if k in self.cached_dmi_info.get('ReadOnlyFields', ()):
+                continue
             off_str = offsets.get(k, "N/A")
             end_str = end_offsets.get(k, "")
             len_val = lengths.get(k, 0)

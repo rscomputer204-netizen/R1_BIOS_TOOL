@@ -27,7 +27,7 @@ class PackagingError(RuntimeError):
 _GALLERIES = ('hp', 'lenovo', 'dell', 'asus', 'acer', 'surface')
 _LOGO_FILES = (
     'main.py', 'hp_logo_images.py', 'hp_logo_preview.py', 'firmware_logo_core.py',
-    'surface_identity.py', 'dmi_extractor.py', 'hp_dmi_extractor.py',
+    'surface_identity.py', 'spi_identity.py', 'dmi_extractor.py', 'hp_dmi_extractor.py',
     *(f'{brand}_logo_scanner.py' for brand in _GALLERIES),
 )
 _REQUIRED = (
@@ -164,6 +164,12 @@ try:
     for mod in (PIL, Image, ImageOps, _imaging, _webp):
         if not Path(mod.__file__).resolve().is_relative_to(home / '_internal' / 'PIL'):
             raise RuntimeError('Pillow loaded from outside the update: ' + mod.__name__)
+    # Do not let an older frozen module mask a missing update dependency.
+    import dmi_extractor
+    import spi_identity
+    for mod in (dmi_extractor, spi_identity):
+        if Path(mod.__file__).resolve() != home / (mod.__name__ + '.py'):
+            raise RuntimeError('Expected the staged client module: ' + mod.__name__)
     for mod in (art, preview):
         if not Path(mod.__file__).resolve().is_relative_to(home):
             raise RuntimeError('Gallery loaded outside the update: ' + mod.__name__)
