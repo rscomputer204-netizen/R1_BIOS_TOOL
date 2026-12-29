@@ -8,12 +8,12 @@ import shutil
 import subprocess
 import sys
 
-from PySide6.QtCore import Qt, QSignalBlocker, Signal, Slot
-from PySide6.QtGui import QColor, QCursor
+from PySide6.QtCore import Qt, QSize, QSignalBlocker, Signal, Slot
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFileDialog, QFrame, QHeaderView,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-    QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from fit_decompile_session import DecompileSession, prepare_launch
@@ -162,6 +162,67 @@ def _child_environment():
     return env
 
 
+# Inline line icons: no extra resources to distribute with the picker.
+_ICONS = {
+    'chip': 'M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3 M9 19v3m6-3v3 M2 9h3m-3 6h3 M19 9h3m-3 6h3',
+    'folder': 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M3 10h18',
+    'refresh': 'M20 10a8 8 0 0 0-14-3L3 10 M3 4v6h6 M4 14a8 8 0 0 0 14 3l3-3 M21 20v-6h-6',
+    'search': 'M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0 M15 15l6 6',
+    'filter': 'M3 6h18 M6 12h12 M10 18h4',
+    'play': 'M7 4l13 8-13 8z',
+    'clear': 'M6 6l12 12 M18 6L6 18',
+}
+
+
+def _icon(key, size=18, color='#adbed3'):
+    edge = size * 2
+    fill = color if key == 'play' else 'none'
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{edge}" height="{edge}" viewBox="0 0 24 24">'
+           f'<path d="{_ICONS[key]}" fill="{fill}" stroke="{color}" stroke-width="1.8" '
+           'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    pixmap = QPixmap()
+    pixmap.loadFromData(svg.encode(), 'SVG')
+    pixmap.setDevicePixelRatio(2)
+    return QIcon(pixmap)
+
+
+def _label(name, text=''):
+    label = QLabel()
+    label.setObjectName(name)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setText(text)
+    return label
+
+
+def _button(label, icon, callback=None, *, name='control', tip=''):
+    button = QPushButton(label)
+    button.setObjectName(name)
+    button.setAutoDefault(False)
+    button.setMinimumHeight(36)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    button.setIcon(_icon(icon, color='#06272b' if name == 'run' else '#afc5d9'))
+    button.setIconSize(QSize(17, 17))
+    button.setAccessibleName(label or tip)
+    button.setToolTip(tip)
+    if callback is not None:
+        button.clicked.connect(callback)
+    return button
+
+
+def _package_label(tool):
+    # The table has a dedicated version column. Keep variants and revision tags.
+    name = re.sub(r'^\d+[.]\s+', '', tool['folder'])
+    if tool['ver']:
+        name = re.sub(r'(?i)(?:^|\s)v' + re.escape(tool['ver']) + r'(?=\s|$)', '', name)
+    return name.strip() or tool['type']
+
+
+def _platform_label(generation):
+    # Simplify only the known registry notation; keep custom descriptions intact.
+    name = re.sub(r'\s+\((?:CSME|CSTXE|ME) v\d+\)$', '', generation)
+    return name.removeprefix('Intel ') if name != generation else generation
+
+
 class FITFinderApp(QMainWindow):
     # Worker threads only deliver data. All widget updates run on the Qt thread.
     output_changed = Signal(str, int, str, object)
@@ -176,237 +237,178 @@ class FITFinderApp(QMainWindow):
         self._next_run = 0
         self._runs = {}
         self.output_changed.connect(self._receive_output)
-        self.setWindowTitle("FITC Picker  |  Intel Flash Image Tool (FIT, FITC & MFIT)")
-        self.setMinimumSize(900, 570)
+        self.setWindowTitle('FITC Picker — R1 BIOS Tool')
+        self.setMinimumSize(690, 430)
         area = self.screen().availableGeometry()
-        self.resize(min(1120, area.width() - 24), min(780, area.height() - 48))
+        self.resize(min(970, area.width() - 24), min(640, area.height() - 48))
         self.setup_ui()
         self.apply_dark_theme()
         self.refresh_tools()
         self.search_input.setFocus()
 
     def setup_ui(self):
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(18, 16, 18, 16)
-        main_layout.setSpacing(12)
-        
-        # --- HEADER SECTION ---
-        header_layout = QHBoxLayout()
-        header_title_layout = QVBoxLayout()
-        
-        title_label = QLabel("INTEL FLASH IMAGE TOOL FINDER")
-        title_label.setObjectName("headerTitle")
-        
-        sub_title = QLabel("Run a tool, then drop your backup into FIT. Keep R1 open until the output is saved.")
-        sub_title.setObjectName("headerSub")
-        
-        header_title_layout.addWidget(title_label)
-        header_title_layout.addWidget(sub_title)
-        header_layout.addLayout(header_title_layout)
-        header_layout.addStretch()
-        
-        # Total tools badge
-        self.badge_count = QLabel(f"TOTAL TOOLS: {len(self.all_tools)}")
-        self.badge_count.setObjectName("badgeCount")
-        header_layout.addWidget(self.badge_count)
-        
-        main_layout.addLayout(header_layout)
-        
-        # --- SEARCH & QUICK FILTER BAR ---
-        search_frame = QFrame()
-        search_frame.setObjectName("searchFrame")
-        search_layout = QVBoxLayout(search_frame)
-        search_layout.setContentsMargins(14, 12, 14, 12)
-        search_layout.setSpacing(10)
-        
-        # Search Box
-        search_row = QHBoxLayout()
-        search_icon_label = QLabel("SEARCH BIOS / ME VERSION:")
-        search_icon_label.setObjectName("searchLabel")
-        
+        panel = QWidget()
+        panel.setObjectName('fitPicker')
+        self.setCentralWidget(panel)
+        main = QVBoxLayout(panel)
+        main.setContentsMargins(22, 18, 22, 18)
+        main.setSpacing(14)
+
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        mark = _label('mark')
+        mark.setPixmap(_icon('chip', 26, '#6fe4da').pixmap(26, 26))
+        header.addWidget(mark)
+        header.addWidget(_label('heading', 'FITC Picker'))
+        self.badge_count = _label('count')
+        header.addWidget(self.badge_count, 0, Qt.AlignVCenter)
+        header.addStretch()
+        self.btn_library = _button('Library', 'folder')
+        self.btn_library.setMinimumWidth(124)
+        self.library_menu = QMenu(self.btn_library)
+        self.library_menu.setObjectName('fitMenu')
+        self.browse_action = self.library_menu.addAction('Choose folder…')
+        self.browse_action.triggered.connect(self.choose_directory)
+        self.btn_default = self.library_menu.addAction('Use R1 library')
+        self.btn_default.triggered.connect(self.use_default_library)
+        self.btn_library.setMenu(self.library_menu)
+        header.addWidget(self.btn_library)
+        self.btn_refresh = _button('', 'refresh', self.refresh_tools, name='rescan', tip='Rescan library (F5)')
+        self.btn_refresh.setFixedWidth(38)
+        header.addWidget(self.btn_refresh)
+        main.addLayout(header)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(10)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Type BIOS or ME version (e.g., 16.1.42.2872, 12.0.40, 11.8.50, 8.1, 15.0, TXE 3)...")
-        self.search_input.setObjectName("searchInput")
+        self.search_input.setObjectName('search')
+        self.search_input.setMinimumHeight(40)
+        self.search_input.setAccessibleName('Search FIT versions and packages')
+        self.search_input.setPlaceholderText('Search version, package or platform')
+        self.search_input.setToolTip('Search a version, e.g. 15.0.35.1951, or a tool family. Ctrl+F')
+        self.search_input.addAction(_icon('search', 18), QLineEdit.ActionPosition.LeadingPosition)
+        self.btn_clear = self.search_input.addAction(_icon('clear', 16), QLineEdit.ActionPosition.TrailingPosition)
+        self.btn_clear.setToolTip('Clear search')
+        self.btn_clear.triggered.connect(lambda: self.set_preset_search(''))
         self.search_input.textChanged.connect(self.on_search_changed)
-        
-        self.btn_clear = QPushButton("CLEAR")
-        self.btn_clear.setObjectName("btnClear")
-        self.btn_clear.clicked.connect(lambda: self.set_preset_search(""))
-        
-        search_row.addWidget(search_icon_label)
-        search_row.addWidget(self.search_input, 1)
-        search_row.addWidget(self.btn_clear)
-        search_layout.addLayout(search_row)
-        
-        # Filter Chips
-        chips_row = QHBoxLayout()
-        chips_row.setSpacing(6)
-        chips_label = QLabel("Quick Presets:")
-        chips_label.setStyleSheet("color: #7b8ea5; font-size: 11px; font-weight: bold;")
-        chips_row.addWidget(chips_label)
-        
-        presets = [
-            ("ALL", ""),
-            ("CSME 16/18", "16/18"),
-            ("CSME 15", "15"),
-            ("CSME 14", "14"),
-            ("CSME 13", "13"),
-            ("CSME 12", "12"),
-            ("CSME 11", "11"),
-            ("ME 10", "10"),
-            ("ME 9", "9"),
-            ("ME 8", "8"),
-            ("CSTXE", "TXE"),
-            ("MFIT", "MFIT"),
-        ]
-        
+        controls.addWidget(self.search_input, 1)
+        self.btn_filter = _button('All tools', 'filter', tip='Quick version presets')
+        self.btn_filter.setMinimumWidth(148)
+        self.btn_filter.setMinimumHeight(40)
+        self.preset_menu = QMenu(self.btn_filter)
+        self.preset_menu.setObjectName('fitMenu')
+        self.preset_menu.setMinimumWidth(168)
         self.presets = {}
-        for name, query in presets:
-            btn = QPushButton(name)
-            btn.setObjectName("chipBtn")
-            btn.clicked.connect(lambda checked=False, q=query: self.set_preset_search(q))
-            self.presets[query] = btn
-            btn.setCheckable(True)
-            chips_row.addWidget(btn)
-            
-        chips_row.addStretch()
-        search_layout.addLayout(chips_row)
-        
-        main_layout.addWidget(search_frame)
-        
-        # --- SELECTED PACKAGE ---
-        self.hero_card = QFrame()
-        self.hero_card.setObjectName("heroCard")
-        hero_layout = QVBoxLayout(self.hero_card)
-        hero_layout.setContentsMargins(16, 14, 16, 14)
-        hero_layout.setSpacing(8)
-        
-        hero_top_row = QHBoxLayout()
-        self.match_status_badge = QLabel("READY - SELECT OR TYPE VERSION")
-        self.match_status_badge.setObjectName("matchBadge")
-        
-        self.match_score_label = QLabel("")
-        self.match_score_label.setStyleSheet("color: #8da4be; font-size: 11px;")
-        
-        hero_top_row.addWidget(self.match_status_badge)
-        hero_top_row.addWidget(self.match_score_label)
-        hero_top_row.addStretch()
-        hero_layout.addLayout(hero_top_row)
-        
-        hero_mid_row = QHBoxLayout()
-        hero_info_layout = QVBoxLayout()
-        
-        self.hero_tool_name = QLabel("No Tool Selected")
-        self.hero_tool_name.setObjectName("heroToolName")
-        
-        self.hero_details = QLabel("Select any tool from the table or search by version above.")
-        self.hero_details.setObjectName("heroDetails")
-        
-        self.hero_path = QLabel("")
-        self.hero_path.setObjectName("heroPath")
-        self.hero_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        for label in (self.hero_tool_name, self.hero_details, self.hero_path):
-            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            label.setTextFormat(Qt.PlainText)
-        
-        hero_info_layout.addWidget(self.hero_tool_name)
-        hero_info_layout.addWidget(self.hero_details)
-        hero_info_layout.addWidget(self.hero_path)
-        hero_mid_row.addLayout(hero_info_layout, 1)
-        
-        # Hero Action Buttons
-        hero_actions_layout = QVBoxLayout()
-        hero_actions_layout.setSpacing(8)
-        
-        self.btn_hero_launch = QPushButton("RUN FLASH IMAGE TOOL")
-        self.btn_hero_launch.setObjectName("btnHeroLaunch")
-        self.btn_hero_launch.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_hero_launch.clicked.connect(self.launch_current_tool)
-        
-        self.btn_hero_folder = QPushButton("OPEN DECOMPILE FOLDER")
-        self.btn_hero_folder.setObjectName("btnHeroFolder")
-        self.btn_hero_folder.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_hero_folder.setEnabled(False)
-        self.btn_hero_folder.clicked.connect(self.open_decompile_folder)
-        
-        hero_actions_layout.addWidget(self.btn_hero_launch)
-        hero_actions_layout.addWidget(self.btn_hero_folder)
-        hero_mid_row.addLayout(hero_actions_layout)
-        
-        hero_layout.addLayout(hero_mid_row)
-        main_layout.addWidget(self.hero_card)
-        
-        # --- TOOLS LIST / TABLE ---
-        table_header_layout = QHBoxLayout()
-        self.table_title = QLabel("AVAILABLE FIT / MFIT PACKAGES")
-        self.table_title.setObjectName("sectionTitle")
-        table_header_layout.addWidget(self.table_title)
-        table_header_layout.addStretch()
-        
-        self.lbl_table_hint = QLabel("Double-click a row to launch the selected tool")
-        self.lbl_table_hint.setStyleSheet("color: #00d2ff; font-size: 11px;")
-        table_header_layout.addWidget(self.lbl_table_hint)
-        main_layout.addLayout(table_header_layout)
-        
-        self.table = QTableWidget()
-        self.table.setColumnCount(6)
-        self.table.setHorizontalHeaderLabels([
-            "#", "Tool Package Name", "Tool Type", "ME / CSME Version", "Target Hardware / Generation", "Executable"
-        ])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        for label, query in (
+            ('All tools', ''), ('CSME 16 / 18', '16/18'), ('CSME 15', '15'),
+            ('CSME 14', '14'), ('CSME 13', '13'), ('CSME 12', '12'), ('CSME 11', '11'),
+            ('ME 10', '10'), ('ME 9', '9'), ('ME 8', '8'), ('CSTXE', 'TXE'), ('MFIT', 'MFIT'),
+        ):
+            if query in ('16/18', '10', 'TXE'):
+                self.preset_menu.addSeparator()
+            action = self.preset_menu.addAction(label)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, value=query: self.set_preset_search(value))
+            self.presets[query] = action
+        self.btn_filter.setMenu(self.preset_menu)
+        controls.addWidget(self.btn_filter)
+        main.addLayout(controls)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setObjectName('packages')
+        self.table.setAccessibleName('Installed FIT packages')
+        self.table.setHorizontalHeaderLabels(['Version', 'Package', 'Platform'])
+        columns = self.table.horizontalHeader()
+        columns.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        columns.setSectionResizeMode(0, QHeaderView.Fixed)
+        columns.resizeSection(0, 144)
+        columns.setSectionResizeMode(1, QHeaderView.Interactive)
+        columns.resizeSection(1, 204)
+        columns.setSectionResizeMode(2, QHeaderView.Stretch)
+        columns.setMinimumSectionSize(110)
+        columns.setHighlightSections(False)
+        columns.setFixedHeight(35)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(31)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideRight)
+        self.table.setTabKeyNavigation(False)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(37)
         self.table.setShowGrid(False)
+        self.table.setMouseTracking(True)
         self.table.itemSelectionChanged.connect(self.on_table_selection_changed)
         self.table.itemDoubleClicked.connect(self.launch_row)
-        
-        main_layout.addWidget(self.table, 1)
-        
-        # --- BOTTOM STATUS BAR ---
-        status_layout = QHBoxLayout()
-        self.status_bar_label = QLabel()
-        self.status_bar_label.setObjectName("statusLabel")
-        self.status_bar_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.status_bar_label.setTextFormat(Qt.PlainText)
-        status_layout.addWidget(self.status_bar_label, 1)
+        main.addWidget(self.table, 1)
 
-        self.btn_default = QPushButton("USE R1 LIBRARY")
-        self.btn_default.setObjectName("btnRefresh")
-        self.btn_default.clicked.connect(self.use_default_library)
-        status_layout.addWidget(self.btn_default)
+        self.empty_state = QFrame()
+        self.empty_state.setObjectName('empty')
+        empty_layout = QVBoxLayout(self.empty_state)
+        empty_layout.setSpacing(7)
+        empty_layout.addStretch()
+        self.empty_title = _label('emptyTitle')
+        self.empty_hint = _label('subtle')
+        for line in (self.empty_title, self.empty_hint):
+            line.setAlignment(Qt.AlignCenter)
+            empty_layout.addWidget(line)
+        empty_layout.addStretch()
+        self.empty_state.hide()
+        main.addWidget(self.empty_state, 1)
 
-        btn_browse = QPushButton("CHOOSE DIRECTORY...")
-        btn_browse.setObjectName("btnRefresh")
-        btn_browse.setToolTip("Choose a trusted local library containing one folder per tool")
-        btn_browse.clicked.connect(self.choose_directory)
-        status_layout.addWidget(btn_browse)
-        
-        btn_refresh = QPushButton("RE-SCAN DIRECTORY")
-        btn_refresh.setObjectName("btnRefresh")
-        btn_refresh.clicked.connect(self.refresh_tools)
-        status_layout.addWidget(btn_refresh)
-        
-        main_layout.addLayout(status_layout)
+        self.hero_card = QFrame()
+        self.hero_card.setObjectName('selection')
+        footer = QHBoxLayout(self.hero_card)
+        footer.setContentsMargins(15, 13, 14, 13)
+        footer.setSpacing(10)
+        details = QVBoxLayout()
+        details.setSpacing(4)
+        selected = QHBoxLayout()
+        selected.setSpacing(9)
+        self.hero_tool_name = _label('packageName')
+        self.hero_tool_name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.match_status_badge = _label('match')
+        selected.addWidget(self.hero_tool_name, 1)
+        selected.addWidget(self.match_status_badge, 0, Qt.AlignVCenter)
+        details.addLayout(selected)
+        self.hero_details = _label('subtle')
+        self.hero_path = _label('output')
+        self.hero_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        for line in (self.hero_details, self.hero_path):
+            line.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            details.addWidget(line)
+        footer.addLayout(details, 1)
+        self.btn_hero_folder = _button(
+            'Decompile folder', 'folder', self.open_decompile_folder, tip='Open decompile folder')
+        self.btn_hero_folder.setEnabled(False)
+        footer.addWidget(self.btn_hero_folder)
+        self.btn_hero_launch = _button('Run', 'play', self.launch_current_tool, name='run')
+        self.btn_hero_launch.setMinimumWidth(102)
+        footer.addWidget(self.btn_hero_launch)
+        main.addWidget(self.hero_card)
+
+        self.find_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
+        self.find_shortcut.activated.connect(self.focus_search)
+        self.refresh_shortcut = QShortcut(QKeySequence('F5'), self)
+        self.refresh_shortcut.activated.connect(self.refresh_tools)
+
+    def focus_search(self):
+        self.search_input.setFocus()
+        self.search_input.selectAll()
 
     def set_preset_search(self, text):
         self.search_input.setText(text)
         self._sync_presets()
-        self.search_input.setFocus()
+        self.focus_search()
 
     def _sync_presets(self):
         value = self.search_input.text().strip().upper()
-        for query, button in self.presets.items():
-            button.setChecked(query == value)
+        for query, action in self.presets.items():
+            action.setChecked(query == value)
+        current = self.presets.get(value)
+        self.btn_filter.setText(current.text() if current is not None else 'Presets')
+        self.btn_filter.setAccessibleName('Preset: ' + self.btn_filter.text())
+        self.btn_clear.setVisible(bool(self.search_input.text()))
 
     def on_search_changed(self, query):
         self._sync_presets()
@@ -473,45 +475,34 @@ class FITFinderApp(QMainWindow):
         return sorted(results or branch, key=lambda row: row[1]["ver_parts"], reverse=True)
 
     def populate_table(self, scored_results):
-        self.table.setRowCount(len(scored_results))
-        self.table_title.setText(f"MATCHING FIT / MFIT PACKAGES ({len(scored_results)})")
-        
-        for row, (score, tool, reason) in enumerate(scored_results):
-            # Column 0: Index
-            idx_item = QTableWidgetItem(f"{row+1:03d}")
-            idx_item.setTextAlignment(Qt.AlignCenter)
-            
-            # Column 1: Folder / Package Name
-            name_item = QTableWidgetItem(tool["folder"])
-            name_item.setToolTip(tool["exe_path"])
-            
-            # Column 2: Tool Type
-            type_item = QTableWidgetItem(tool["type"])
-            type_item.setTextAlignment(Qt.AlignCenter)
-            
-            # Column 3: ME Version
-            ver_text = f"v{tool['ver']}" if tool['ver'] else "-"
-            ver_item = QTableWidgetItem(ver_text)
-            ver_item.setTextAlignment(Qt.AlignCenter)
-            
-            # Column 4: Hardware Generation
-            gen_item = QTableWidgetItem(tool["generation"])
-            gen_item.setToolTip(tool["generation"])
-            
-            # Column 5: Executable
-            exe_item = QTableWidgetItem(tool["exe"])
-            exe_item.setTextAlignment(Qt.AlignCenter)
-            exe_item.setForeground(QColor("#00d2ff"))
-
-            self.table.setItem(row, 0, idx_item)
-            self.table.setItem(row, 1, name_item)
-            self.table.setItem(row, 2, type_item)
-            self.table.setItem(row, 3, ver_item)
-            self.table.setItem(row, 4, gen_item)
-            self.table.setItem(row, 5, exe_item)
-            
-        if scored_results:
-            self.table.selectRow(0)
+        shown = len(scored_results)
+        total = len(self.all_tools)
+        count = '1 tool' if total == 1 else f'{total} tools'
+        self.badge_count.setText(f'{shown} of {total}' if self.search_input.text().strip() else count)
+        self.table.setRowCount(shown)
+        self.empty_state.setVisible(not shown)
+        self.table.setVisible(bool(shown))
+        self.hero_card.setVisible(bool(shown))
+        if not shown:
+            self.empty_title.setText('No matching tools' if total else 'No tools found')
+            self.empty_hint.setText('Try a shorter version or clear the search.' if total else
+                                    'Choose a trusted folder in Library, then rescan.')
+            return
+        for row, (_, tool, _reason) in enumerate(scored_results):
+            version = QTableWidgetItem(tool['ver'] or '—')
+            font = version.font()
+            font.setBold(True)
+            version.setFont(font)
+            version.setToolTip(tool['type'] + '  ·  ' + tool['exe'])
+            name = QTableWidgetItem(_package_label(tool))
+            name.setToolTip(tool['exe_path'])
+            generation = QTableWidgetItem(_platform_label(tool['generation']))
+            generation.setToolTip(tool['generation'])
+            generation.setForeground(QColor('#b2c6d9'))
+            for column, item in enumerate((version, name, generation)):
+                self.table.setItem(row, column, item)
+        self.table.setCurrentCell(0, 0)
+        self.table.selectRow(0)
 
     def on_table_selection_changed(self):
         items = self.table.selectedItems()
@@ -523,44 +514,34 @@ class FITFinderApp(QMainWindow):
         self.selected_tool = match[1] if match else None
         self.btn_hero_launch.setEnabled(bool(match))
         self.btn_hero_folder.setEnabled(False)
-        self.match_score_label.clear()
+        self.match_status_badge.hide()
+        self.hero_path.hide()
+        self.hero_path.clear()
+        self.hero_details.hide()
+        self.match_status_badge.clear()
         if not match:
-            self.match_status_badge.setText("NO SELECTION")
-            self.match_status_badge.setStyleSheet("background: #392d1c; color: #ffd08a;")
-            if not self.all_tools:
-                title = "No FIT tools found"
-                help_text = "Choose a trusted tools directory with one subfolder per package, then re-scan."
-            elif not self._matches:
-                title = "No matching tool"
-                help_text = "Try a shorter version such as 15.0, or clear the search."
-            else:
-                title = "Select a tool"
-                help_text = "Click a package to see its details."
-            self.hero_tool_name.setText(title)
-            self.hero_details.setText(help_text)
-            self.hero_path.clear()
-            self.btn_hero_folder.setToolTip("")
-            for label in (self.hero_tool_name, self.hero_details, self.hero_path):
-                label.setToolTip("")
-            self.btn_hero_launch.setText("RUN TOOL")
+            self.hero_tool_name.setText('Select a tool')
+            for item in (self.hero_tool_name, self.hero_path, self.btn_hero_folder, self.btn_hero_launch):
+                item.setToolTip('')
             return
-
         _, tool, reason = match
-        self.match_status_badge.setText(reason)
-        if reason == "SAME BRANCH ONLY":
-            self.match_status_badge.setStyleSheet("background: #392d1c; color: #ffd08a;")
-            self.match_score_label.setText("No exact build installed. Check the tool version before launching.")
-        else:
-            self.match_status_badge.setStyleSheet("background: #1e293b; color: #00d2ff; font-weight: bold;")
-        self.hero_tool_name.setText(tool["folder"])
-        version = "v" + tool["ver"] if tool["ver"] else "Not listed"
-        self.hero_details.setText(
-            f"Type: {tool['type']}  |  Version: {version}  |  Generation: {tool['generation']}"
+        self.hero_tool_name.setText(tool['folder'])
+        self.hero_tool_name.setToolTip(tool['exe_path'])
+        self.btn_hero_launch.setToolTip(
+            f"Run {tool['exe']} or double-click the selected row.\n"
+            'Drop a BIOS backup into FIT and keep R1 open until the output is saved.'
         )
+        warning = reason == 'SAME BRANCH ONLY'
+        if warning or reason == 'EXACT VERSION':
+            self.match_status_badge.setText(reason)
+            self.match_status_badge.setProperty('warning', warning)
+            self.match_status_badge.style().unpolish(self.match_status_badge)
+            self.match_status_badge.style().polish(self.match_status_badge)
+            self.match_status_badge.show()
+        self.hero_details.setText('No exact build. Verify the version.' if warning else tool['exe'])
+        self.hero_details.setToolTip(tool['generation'] + '  ·  ' + tool['exe'])
+        self.hero_details.setStyleSheet('color: #ffc78d;' if warning else '')
         self._show_decompile_location()
-        for label in (self.hero_tool_name, self.hero_details):
-            label.setToolTip(label.text())
-        self.btn_hero_launch.setText(f"RUN {tool['exe']}")
 
     def launch_row(self, item):
         if item is not None and 0 <= item.row() < len(self._matches):
@@ -581,19 +562,22 @@ class FITFinderApp(QMainWindow):
         if not self.selected_tool:
             return
         key = self.selected_tool["exe_path"]
-        hint = "Run the tool and drop a BIOS backup into FIT."
+        hint = 'Run FIT and drop a backup into it. Keep R1 open until the output is saved.'
         run, status, directory = self._runs.get(key, (0, hint, None))
         if directory is not None and not self._output_exists(directory):
-            status = "The saved folder is no longer available."
+            status = 'Saved folder no longer available.'
             directory = None
             self._runs[key] = (run, status, None)
         available = directory is not None
-        location = f"Decompile Location: {directory if available else status}"
+        location = str(directory) if available else status
         self.hero_path.setText(location)
         self.hero_path.setToolTip(location)
-        self.hero_path.setStyleSheet("color: #50e5ca;" if available else "")
+        self.hero_path.setStyleSheet('color: #67e5cf;' if available else '')
+        self.hero_path.setVisible(bool(run))
+        branch_only = self.match_status_badge.property('warning') and not self.match_status_badge.isHidden()
+        self.hero_details.setVisible(not run or bool(branch_only))
         self.btn_hero_folder.setEnabled(available)
-        self.btn_hero_folder.setToolTip(str(directory) if available else status)
+        self.btn_hero_folder.setToolTip(location)
 
     @staticmethod
     def _output_exists(directory):
@@ -641,7 +625,7 @@ class FITFinderApp(QMainWindow):
             report("Launch failed. No output folder.", None)
             QMessageBox.critical(self, "Launch failed", f"Could not open {path}:\n{exc}")
             return
-        report("Waiting for a backup in FIT...", None)
+        report("Drop a backup into FIT. Keep R1 open until saved.", None)
         try:
             session.start(process)
         except RuntimeError:
@@ -682,221 +666,83 @@ class FITFinderApp(QMainWindow):
                 self.tools_dir = root.resolve()
                 self.all_tools = tools
                 break
-        count = len(self.all_tools)
-        self.badge_count.setText(f"TOTAL TOOLS: {count}")
-        self.presets[""].setText(f"ALL ({count})")
         self.btn_default.setVisible(self._custom_dir is not None)
-        self.status_bar_label.setText(f"Directory: {self.tools_dir}")
-        self.status_bar_label.setToolTip(str(self.tools_dir))
+        self.btn_library.setToolTip(str(self.tools_dir))
+        self.btn_library.setText('Library' if self._custom_dir is None else 'Custom library')
+        self.btn_library.setAccessibleName(self.btn_library.text())
         self.on_search_changed(self.search_input.text())
 
     def apply_dark_theme(self):
         self.setStyleSheet("""
-            QMainWindow {
-                background-color: #0b111b;
+            QWidget#fitPicker { background: #0c121b; }
+            QWidget#fitPicker QWidget { font-family: 'Segoe UI'; font-size: 13px; }
+            QWidget#fitPicker QLabel { background: transparent; border: none; color: #dce9f7; }
+            QWidget#fitPicker QLabel#heading { font-size: 21px; font-weight: bold; color: #f2f7fc; }
+            QWidget#fitPicker QLabel#count {
+                padding: 4px 9px; border-radius: 6px; background: #172536; color: #adcadf; font-size: 12px;
             }
-            QWidget {
-                color: #e2e8f0;
-                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            QWidget#fitPicker QLineEdit#search {
+                background: #101b29; border: 1px solid #31465c; border-radius: 8px;
+                color: #edf6fc; padding: 2px 8px; selection-background-color: #22586c;
             }
-            QPushButton {
-                margin: 0;
-                text-align: center;
+            QWidget#fitPicker QLineEdit#search:focus { border-color: #438894; }
+            QWidget#fitPicker QPushButton {
+                background: #172334; color: #d0e1ee; border: 1px solid #304358;
+                margin: 0; border-radius: 7px; padding: 4px 11px; font-weight: 600; text-align: center;
             }
-            #headerTitle {
-                color: #00d2ff;
-                font-size: 20px;
-                font-weight: 800;
-                letter-spacing: 1px;
+            QWidget#fitPicker QPushButton:hover, QWidget#fitPicker QPushButton:focus {
+                background: #203448; border-color: #50849c;
             }
-            #headerSub {
-                color: #8da4be;
-                font-size: 12px;
+            QWidget#fitPicker QPushButton:pressed { background: #25465b; }
+            QWidget#fitPicker QPushButton#rescan { padding: 0; }
+            QWidget#fitPicker QPushButton:disabled { background: #131e2c; border-color: #26384b; color: #8199ae; }
+            QWidget#fitPicker QPushButton::menu-indicator { subcontrol-position: right center; right: 8px; }
+            QWidget#fitPicker QPushButton::menu-indicator:open { subcontrol-position: right center; }
+            QWidget#fitPicker QPushButton:has-menu { padding-right: 26px; }
+            QWidget#fitPicker QPushButton#run {
+                background: #64e2d4; border: 1px solid #86eddf; color: #06272b; font-weight: bold;
             }
-            #badgeCount {
-                background-color: #162438;
-                color: #00d2ff;
-                border: 1px solid #1e3a5f;
-                border-radius: 6px;
-                padding: 6px 14px;
-                font-size: 12px;
-                font-weight: 700;
+            QWidget#fitPicker QPushButton#run:hover { background: #8cf2e6; }
+            QWidget#fitPicker QPushButton#run:pressed { background: #43c5bd; }
+            QWidget#fitPicker QPushButton#run:disabled { color: #7f96ac; background: #1a2b3d; border-color: #2b3c4e; }
+            QMenu#fitMenu {
+                color: #dcebf7; background: #142132; border: 1px solid #345068;
+                padding: 5px; font-family: 'Segoe UI'; font-size: 13px;
             }
-            #searchFrame {
-                background-color: #111a28;
-                border: 1px solid #1f2f45;
-                border-radius: 8px;
+            QMenu#fitMenu::item { padding: 6px 19px 6px 24px; border-radius: 4px; }
+            QMenu#fitMenu::item:selected { background: #1e4254; color: #95f6f0; }
+            QMenu#fitMenu::separator { background: #2d4258; height: 1px; margin: 4px; }
+            QTableWidget#packages, QFrame#empty {
+                background: #101a27; color: #e7eff6; border: 1px solid #283a50;
+                border-radius: 9px; outline: none; selection-background-color: #16404e;
+                selection-color: #f3fbff;
             }
-            #searchLabel {
-                color: #00d2ff;
-                font-size: 12px;
-                font-weight: 700;
+            QTableWidget#packages::item { padding: 0 12px; border: none; border-bottom: 1px solid #1c2a3a; }
+            QTableWidget#packages::item:hover { background: #182c3d; }
+            QTableWidget#packages::item:selected { color: #edfcff; background: #17404e; border-bottom: 1px solid #255468; }
+            QTableWidget#packages QHeaderView { background: #19293b; }
+            QTableWidget#packages QHeaderView::section {
+                background: #19293b; color: #b7cede; padding: 0 12px; border: none;
+                border-bottom: 1px solid #2c4259; font-weight: 600; font-size: 12px;
             }
-            #searchInput {
-                background-color: #0a0f18;
-                border: 1px solid #243b5a;
-                border-radius: 6px;
-                color: #ffffff;
-                padding: 8px 12px;
-                font-size: 13px;
+            QTableWidget#packages QScrollBar:vertical { background: #101a27; width: 10px; margin: 3px 1px; }
+            QTableWidget#packages QScrollBar::handle:vertical { background: #415974; min-height: 25px; border-radius: 4px; }
+            QTableWidget#packages QScrollBar::handle:vertical:hover { background: #6598af; }
+            QTableWidget#packages QScrollBar::add-line:vertical, QTableWidget#packages QScrollBar::sub-line:vertical {
+                height: 0; border: none; background: none;
             }
-            #searchInput:focus {
-                border: 1px solid #00d2ff;
+            QTableWidget#packages QScrollBar::sub-page:vertical, QTableWidget#packages QScrollBar::add-page:vertical { background: none; }
+            QFrame#selection { background: #131f2e; border: 1px solid #2a4157; border-radius: 10px; }
+            QWidget#fitPicker QLabel#packageName, QWidget#fitPicker QLabel#emptyTitle {
+                font-size: 16px; font-weight: bold; color: #f0f7fc;
             }
-            #btnClear {
-                background-color: #1f2b3e;
-                color: #a0aec0;
-                border: 1px solid #2d3f58;
-                border-radius: 6px;
-                padding: 8px 14px;
-                font-size: 11px;
-                font-weight: 700;
+            QWidget#fitPicker QLabel#subtle, QWidget#fitPicker QLabel#output { color: #a6bfd1; font-size: 12px; }
+            QWidget#fitPicker QLabel#match {
+                color: #8aecde; background: #12383d; padding: 4px 8px; font-size: 10px; font-weight: bold; border-radius: 5px;
             }
-            #btnClear:hover {
-                background-color: #2d3f58;
-                color: #ffffff;
-            }
-            #chipBtn {
-                background-color: #162234;
-                color: #a0c0e0;
-                border: 1px solid #223550;
-                border-radius: 4px;
-                padding: 4px 8px;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            #chipBtn:checked {
-                background-color: #15374b;
-                color: #4de1ff;
-                border: 1px solid #188ba6;
-            }
-            #chipBtn:hover {
-                background-color: #00d2ff;
-                color: #041208;
-                font-weight: bold;
-            }
-            #heroCard {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #121d2d, stop:1 #0c1421);
-                border: 1px solid #1e3656;
-                border-left: 4px solid #00d2ff;
-                border-radius: 8px;
-            }
-            #matchBadge {
-                border-radius: 4px;
-                padding: 3px 10px;
-                font-size: 11px;
-            }
-            #heroToolName {
-                color: #ffffff;
-                font-size: 18px;
-                font-weight: 800;
-            }
-            #heroDetails {
-                color: #a0c2de;
-                font-size: 12px;
-            }
-            #heroPath {
-                color: #8ca5c2;
-                font-size: 11px;
-                font-family: Consolas, monospace;
-            }
-            #btnHeroLaunch {
-                background-color: #00d2ff;
-                color: #021422;
-                border: none;
-                border-radius: 6px;
-                padding: 10px 20px;
-                font-size: 13px;
-                font-weight: 800;
-                letter-spacing: 0.5px;
-            }
-            #btnHeroLaunch:hover {
-                background-color: #33dcff;
-            }
-            #btnHeroLaunch:disabled {
-                background-color: #243548;
-                color: #62758d;
-            }
-            #btnHeroFolder {
-                background-color: #19273a;
-                color: #e2e8f0;
-                border: 1px solid #2b4263;
-                border-radius: 6px;
-                padding: 8px 16px;
-                font-size: 12px;
-                font-weight: 700;
-            }
-            #btnHeroFolder:hover {
-                background-color: #243852;
-                color: #ffffff;
-            }
-            #btnHeroFolder:disabled {
-                color: #62758d;
-                border-color: #283444;
-            }
-            #sectionTitle {
-                color: #00d2ff;
-                font-size: 13px;
-                font-weight: 800;
-                letter-spacing: 0.5px;
-            }
-            QTableWidget {
-                background-color: #0e1623;
-                border: 1px solid #1a283c;
-                border-radius: 6px;
-                gridline-color: transparent;
-                selection-background-color: #1b3558;
-                selection-color: #00d2ff;
-                font-size: 12px;
-            }
-            QTableWidget::item {
-                padding: 6px;
-                border-bottom: 1px solid #142031;
-            }
-            QTableWidget::item:selected {
-                background-color: #183354;
-                color: #ffffff;
-            }
-            QHeaderView::section {
-                background-color: #131e2e;
-                font-family: 'Segoe UI', sans-serif;
-                color: #8da4be;
-                padding: 8px;
-                font-weight: 700;
-                font-size: 11px;
-                border: none;
-                border-bottom: 1px solid #1e324c;
-            }
-            #statusLabel {
-                color: #8ca5c2;
-                font-size: 11px;
-            }
-            #btnRefresh {
-                background-color: transparent;
-                color: #7b94b0;
-                border: 1px solid #203148;
-                border-radius: 4px;
-                padding: 4px 10px;
-                font-size: 11px;
-            }
-            #btnRefresh:hover {
-                background-color: #1a283c;
-                color: #ffffff;
-            }
-            QScrollBar:vertical {
-                background: #0e1623;
-                width: 10px;
-                margin: 0px;
-            }
-            QScrollBar::handle:vertical {
-                background: #243852;
-                min-height: 20px;
-                border-radius: 4px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: #00d2ff;
-            }
+            QWidget#fitPicker QLabel#match[warning="true"] { color: #ffd098; background: #3c2d21; }
         """)
+
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
