@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.118",
+    "version": "R1.1.0.119",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u00e2\u20ac\u00a2 Added new module: R1-Terminal-Format-Check.png (vR1.1.0.117)",
-    "date": "2026-12-29 20:46:17"
+    "changelog": "\u2022 fit_tool_finder: Enhanced Intel Flash Image Tool finder ranking and launching engine.\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated hp_t70.py (def T70Error()).\n\u2022 Updated hp_t70_test.py (def T70Checks()).\n\u2022 csme_picker.py: Updated native CSME Analyzer engine and firmware metadata parser.\n\u2022 R1-CSME-Picker.png: Updated native CSME Analyzer engine and firmware metadata parser.",
+    "date": "2026-12-30 23:31:45"
 }

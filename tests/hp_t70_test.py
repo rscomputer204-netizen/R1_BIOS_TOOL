@@ -240,6 +240,76 @@ class T70Checks(unittest.TestCase):
                     t70.prepare(source, package, root)
                 reader.assert_not_called()
 
+    def test_details_accepts_t70_models_and_rejects_other_models(self):
+        nv_offset = hex(t70._REGION_SIZE + t70._NV_START + 0x100)
+        for model_name in (
+            'HP ProBook 430 G8 Notebook PC',
+            'HP ProBook 440 G8 Notebook PC',
+            'HP ProBook 450 G8 Notebook PC',
+        ):
+            dmi = {
+                'Details': {'System Model': model_name, 'Serial Number': '5CD1370XBL'},
+                'Offsets': {'System Model': nv_offset, 'Serial Number': nv_offset},
+                'Lengths': {'System Model': len(model_name), 'Serial Number': 10},
+            }
+            with patch.object(t70.HPDMIExtractor, 'extract', return_value=dmi):
+                fields = t70._details('dummy.bin')
+                self.assertEqual(fields['System Model'], model_name)
+
+        bad_model = {
+            'Details': {'System Model': 'HP ProBook 450 G9 Notebook PC', 'Serial Number': '5CD1370XBL'},
+            'Offsets': {'System Model': nv_offset, 'Serial Number': nv_offset},
+            'Lengths': {'System Model': 29, 'Serial Number': 10},
+        }
+        with patch.object(t70.HPDMIExtractor, 'extract', return_value=bad_model):
+            with self.assertRaisesRegex(t70.T70Error, '430/440/450 G8'):
+                t70._details('dummy.bin')
+
+        no_serial = {
+            'Details': {'System Model': 'HP ProBook 440 G8 Notebook PC'},
+            'Offsets': {'System Model': nv_offset},
+            'Lengths': {'System Model': 29},
+        }
+        with patch.object(t70.HPDMIExtractor, 'extract', return_value=no_serial):
+            with self.assertRaisesRegex(t70.T70Error, '430/440/450 G8'):
+                t70._details('dummy.bin')
+
+    def test_save_copy_replaces_entire_bios_region_without_copying_old_dmi(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / '440_g8.bin'
+            choice = root / 'T70_01250100.bin'
+            destination = root / '440_g8_out.bin'
+
+            fw_region = bytearray(self.region)
+            fw_region[:t70._PRE_FV] = b'\xff' * t70._PRE_FV
+            member = fake_member(bytes(fw_region))
+            choice.write_bytes(member)
+
+            orig_main = bytearray(self.main)
+            logo_off = t70._REGION_SIZE + 0x9000
+            dmi_off = t70._REGION_SIZE + t70._NV_START + 0x200
+            orig_main[logo_off:logo_off+10] = b'\xff\xd8\xff\xe0\x00\x10JFIF'
+            orig_main[dmi_off:dmi_off+10] = b'5CD1370XBL'
+            source.write_bytes(bytes(orig_main))
+
+            nv_offset = hex(t70._REGION_SIZE + t70._NV_START + 0x100)
+            dmi = {
+                'Details': {'System Model': 'HP ProBook 440 G8 Notebook PC', 'Serial Number': '5CD1370XBL'},
+                'Offsets': {'System Model': nv_offset, 'Serial Number': nv_offset},
+                'Lengths': {'System Model': 29, 'Serial Number': 10},
+            }
+            review = t70.Review(source, t70._digest(bytes(orig_main)), '01.25.01', 'sp173874',
+                                '01.25.01', (choice,), choice, t70._digest(member),
+                                'HP ProBook 440 G8 Notebook PC')
+            with patch.object(t70.HPDMIExtractor, 'extract', return_value=dmi):
+                report = t70.save_copy(review, choice, destination)
+            written = destination.read_bytes()
+            self.assertEqual(report['size'], len(orig_main))
+            self.assertEqual(written[:t70._REGION_SIZE], bytes(orig_main[:t70._REGION_SIZE]))
+            self.assertEqual(written[t70._REGION_SIZE:], bytes(fw_region))
+            self.assertNotIn(b'5CD1370XBL', written)
+
 
 if __name__ == '__main__':
     unittest.main()

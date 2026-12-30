@@ -13,7 +13,7 @@ from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFileDialog, QFrame, QHeaderView,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-    QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QSizePolicy, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from fit_decompile_session import DecompileSession, prepare_launch
@@ -164,6 +164,8 @@ def _child_environment():
 
 # Inline line icons: no extra resources to distribute with the picker.
 _ICONS = {
+    'save': 'M12 3v12 M7 10l5 5 5-5 M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
+    'next': 'M4 12h16 M13 5l7 7-7 7',
     'chip': 'M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3 M9 19v3m6-3v3 M2 9h3m-3 6h3 M19 9h3m-3 6h3',
     'folder': 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M3 10h18',
     'refresh': 'M20 10a8 8 0 0 0-14-3L3 10 M3 4v6h6 M4 14a8 8 0 0 0 14 3l3-3 M21 20v-6h-6',
@@ -249,7 +251,11 @@ class FITFinderApp(QMainWindow):
     def setup_ui(self):
         panel = QWidget()
         panel.setObjectName('fitPicker')
-        self.setCentralWidget(panel)
+        self.pages = QStackedWidget()
+        self.setCentralWidget(self.pages)
+        self.fit_page = panel
+        self.csme_page = None
+        self.pages.addWidget(panel)
         main = QVBoxLayout(panel)
         main.setContentsMargins(22, 18, 22, 18)
         main.setSpacing(14)
@@ -262,6 +268,9 @@ class FITFinderApp(QMainWindow):
         header.addWidget(_label('heading', 'FITC Picker'))
         self.badge_count = _label('count')
         header.addWidget(self.badge_count, 0, Qt.AlignVCenter)
+        self.btn_csme = _button('CSME Picker', 'chip', self.show_csme, name='switchPicker',
+                                tip='Browse local Intel ME and CSME firmware')
+        header.addWidget(self.btn_csme)
         header.addStretch()
         self.btn_library = _button('Library', 'folder')
         self.btn_library.setMinimumWidth(124)
@@ -390,11 +399,35 @@ class FITFinderApp(QMainWindow):
         self.find_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
         self.find_shortcut.activated.connect(self.focus_search)
         self.refresh_shortcut = QShortcut(QKeySequence('F5'), self)
-        self.refresh_shortcut.activated.connect(self.refresh_tools)
+        self.refresh_shortcut.activated.connect(self.refresh_current_page)
+
+    def show_csme(self):
+        if self.csme_page is None:
+            from csme_picker import CSMEPicker
+            handoff = getattr(self.parentWidget(), 'review_csme_selection', None)
+            self.csme_page = CSMEPicker(self.pages, self.show_fit, handoff)
+            self.pages.addWidget(self.csme_page)
+        else:
+            self.csme_page.refresh()
+        self.pages.setCurrentWidget(self.csme_page)
+        self.setWindowTitle('CSME Picker — R1 BIOS Tool')
+        self.focus_search()
+
+    def show_fit(self):
+        self.pages.setCurrentWidget(self.fit_page)
+        self.setWindowTitle('FITC Picker — R1 BIOS Tool')
+        self.focus_search()
+
+    def refresh_current_page(self):
+        if self.csme_page is not None and self.pages.currentWidget() is self.csme_page:
+            self.csme_page.refresh()
+        else:
+            self.refresh_tools()
 
     def focus_search(self):
-        self.search_input.setFocus()
-        self.search_input.selectAll()
+        field = self.search_input if self.pages.currentWidget() is self.fit_page else self.csme_page.search_input
+        field.setFocus()
+        field.selectAll()
 
     def set_preset_search(self, text):
         self.search_input.setText(text)
@@ -695,6 +728,10 @@ class FITFinderApp(QMainWindow):
             }
             QWidget#fitPicker QPushButton:pressed { background: #25465b; }
             QWidget#fitPicker QPushButton#rescan { padding: 0; }
+            QWidget#fitPicker QPushButton#switchPicker {
+                background: #14353e; border-color: #27606a; color: #82e8de; padding: 4px 12px;
+            }
+            QWidget#fitPicker QPushButton#switchPicker:hover { background: #1a4851; }
             QWidget#fitPicker QPushButton:disabled { background: #131e2c; border-color: #26384b; color: #8199ae; }
             QWidget#fitPicker QPushButton::menu-indicator { subcontrol-position: right center; right: 8px; }
             QWidget#fitPicker QPushButton::menu-indicator:open { subcontrol-position: right center; }

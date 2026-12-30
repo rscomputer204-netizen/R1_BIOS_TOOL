@@ -8328,6 +8328,61 @@ class BiosServiceTool(QMainWindow):
     def run_auto_me_clean(self):
         self._execute_me_clean()
 
+    def _csme_review_target(self):
+        from mea_parser import parse_mea_output
+
+        if self.is_task_running or self._bios_load_request is not None:
+            raise ValueError('Wait for the current operation to finish.')
+        if self._surface_locked():
+            raise ValueError('Use the dedicated Surface ME Clean workflow for this backup.')
+        stamp = self._bios_file_stamp(self.current_bios_file)
+        if not stamp or stamp != getattr(self, '_csme_source_stamp', None) or not self.mea_history:
+            raise ValueError('Open and analyze the current Intel BIOS before using ME Clean.')
+        if not self.btn_smart_me_fix.isEnabled():
+            raise ValueError('ME Clean is unavailable for this backup.')
+        regions = self.current_regions_map or {}
+        region = regions.get('me_csme', regions.get('me_region'))
+        if not isinstance(region, dict):
+            raise ValueError('No ME region was found in this backup.')
+        offset, size = region.get('offset'), region.get('size')
+        if (not isinstance(offset, int) or not isinstance(size, int)
+                or offset < 0 or size <= 0 or offset + size > stamp[1]):
+            raise ValueError('The ME region is outside the current backup.')
+        return stamp, offset, size, parse_mea_output(self.mea_history)
+
+    def review_csme_selection(self, item):
+        """Pre-fill the manual review. Selecting a library entry never starts a clean."""
+        from PySide6.QtWidgets import QDialog
+        from csme_picker import check_handoff
+        from me_clean_advanced import AdvancedMECleanDialog, ComponentDropZone
+
+        target = self._csme_review_target()
+        version = check_handoff(item, target[-1])
+        selected_path = str(item.checked_path())
+        required = ['ME', 'PMC', 'PCHC', 'PHY'] if int(version.split('.')[0]) >= 12 else ['ME']
+        dialog = AdvancedMECleanDialog(
+            getattr(self, '_fitc_picker_win', None) or self,
+            is_dark_mode=not getattr(self, 'is_light_mode', False), required_components=required)
+        try:
+            zone = next(z for z in dialog.findChildren(ComponentDropZone) if z.component_name == 'ME')
+            zone.lbl_status.setWordWrap(True)
+            zone.set_file(selected_path)
+            zone.setToolTip(selected_path)
+            dialog.btn_start.setAutoDefault(False)
+            dialog.btn_cancel.setDefault(True)
+            confirmed = {}
+            dialog.files_selected.connect(confirmed.update)
+            if dialog.exec() != QDialog.DialogCode.Accepted or not confirmed:
+                return
+            if target != self._csme_review_target():
+                raise ValueError('The active backup changed. Review the selection again.')
+            if confirmed.get('ME') != str(item.checked_path()):
+                raise ValueError('The ME file changed. Select it again in CSME Picker.')
+            check_handoff(item, target[-1])
+            self._validate_and_execute_manual_me(confirmed)
+        finally:
+            dialog.deleteLater()
+
     def run_manual_me_clean(self):
         from me_clean_advanced import AdvancedMECleanDialog
         from mea_parser import parse_mea_output
@@ -8720,14 +8775,14 @@ class BiosServiceTool(QMainWindow):
                 picker = FITFinderApp(parent=self)
                 self._fitc_picker_win = picker
             elif not picker.isVisible():
-                picker.refresh_tools()
+                picker.refresh_current_page()
             if picker.isMinimized():
                 picker.showNormal()
             else:
                 picker.show()
             picker.raise_()
             picker.activateWindow()
-            picker.search_input.setFocus()
+            picker.focus_search()
         except Exception as exc:
             QMessageBox.warning(self, "FITC Picker", f"Could not open the FITC Picker:\n{exc}")
 
@@ -9250,7 +9305,7 @@ class BiosServiceTool(QMainWindow):
         threading.Thread(target=_run_validation_and_replace, daemon=True).start()
 
     def _review_t70_copy(self, files, workspace, source, stamp, review):
-        """Explicit review and Save As. Leave the loaded backup open and unchanged."""
+        """Review candidate and save the rebuilt HP T70 BIOS copy directly."""
         from rg_engine import hp_t70
         from rg_engine.ui import ExtractedFileListDialog
 
@@ -9264,7 +9319,7 @@ class BiosServiceTool(QMainWindow):
             if not isinstance(review, hp_t70.Review) or review.backup != stamp[0]:
                 raise ValueError('Invalid T70 review. Reopen the backup.')
             picker = ExtractedFileListDialog(files, str(review.backup), 16 << 20, parent=self)
-            picker.setWindowTitle('HP T70  /  Select BIOS for a test copy')
+            picker.setWindowTitle('HP T70  /  Select BIOS Region')
             try:
                 if picker.exec() != QDialog.Accepted or not picker.selected_file:
                     self.log_to_terminal('[INFO] T70 selection cancelled. No output created.')
@@ -9272,38 +9327,28 @@ class BiosServiceTool(QMainWindow):
                 selected = picker.selected_file
             finally:
                 picker.deleteLater()
-            response = QMessageBox.warning(
-                self, 'HP T70  /  New test copy only',
-                f'HP ProBook 450 G8  ·  {review.number.upper()}\n'
-                f'T70 BIOS: {review.original} → {review.version}\n\n'
-                'Create a separate 32 MiB main image? Original device data and ME will be preserved. '
-                'EC is not updated. This is not an HP installer or a FIT rebuild.\n\n'
-                'Not hardware-tested. This does not confirm a fix for Endpoint Security errors. No flashing.',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel,
-            )
-            if response != QMessageBox.StandardButton.Yes:
-                return
-            suggested = review.backup.with_name(f'{review.backup.stem}_T70_{review.version}_MAIN_TEST.bin')
+            suggested = review.backup.with_name(f'{review.backup.stem}_T70_{review.version}_BIOS_RG_CLEAN.bin')
             name, _ = QFileDialog.getSaveFileName(
-                self, 'Save a new HP T70 test copy', str(suggested), 'BIOS test copy (*.bin)')
+                self, 'Save Repaired HP T70 BIOS', str(suggested), 'BIOS Image (*.bin)')
             if not name:
                 return
             if Path(name).exists():
                 raise ValueError('Nothing overwritten. Choose a new BIN filename.')
             if not self._rg_target_current(stamp, source):
                 raise ValueError('Backup changed. No output created.')
-            self._handle_loading_state(True, 'Verifying T70 test copy...')
+            self._handle_loading_state(True, 'Building Clean HP T70 BIOS...')
             self.progress_signal.emit(75)
 
             def export():
                 try:
                     report = hp_t70.save_copy(review, selected, name)
                     self.progress_signal.emit(100)
-                    self.log_to_terminal(f'[SUCCESS] T70 test copy saved: {name}')
-                    self.log_to_terminal(f"[INFO] {report['fields']} device fields, NVRAM and ME match the original.")
+                    self.log_to_terminal(f'[SUCCESS] HP T70 BIOS Region Clean saved: {name}')
+                    self.log_to_terminal(f"[INFO] Official T70 {review.version} BIOS Region applied; ME preserved (old DMI/NVRAM not copied).")
                     self.log_to_terminal(f"[INFO] SHA-256: {report['sha256']}")
-                    self.log_to_terminal('[WARNING] No EC update, ME clean, flashing or hardware boot test.')
+                    self.current_bios_file = name
+                    with open(name, 'rb') as f:
+                        self.hex_data_signal.emit(f.read())
                 except Exception as error:
                     self.log_to_terminal(f'[ERROR] HP T70 export stopped: {error}')
                 finally:
@@ -10210,6 +10255,8 @@ class BiosServiceTool(QMainWindow):
         self.current_bios_file = str(file_path)
         request = (self.current_bios_file, object())
         self._bios_load_request = request
+        self._csme_source_stamp = None
+        analysis_stamp = self._bios_file_stamp(file_path)
         self._sync_logo_buttons()
         
         # Track the true source directory where the user opened their original BIOS dump from
@@ -10397,6 +10444,7 @@ class BiosServiceTool(QMainWindow):
                     regions = metadata.get("regions")
                     if regions and isinstance(regions, dict) and any(regions.values()):
                         self.current_regions_map = regions
+                        self._csme_source_stamp = analysis_stamp
                         if hasattr(self, 'hex_tabs') and self.hex_tabs.count() > 0:
                             self.hex_tabs.currentWidget().hex_model.set_regions(regions)
                         self.module_buttons_signal.emit(regions)

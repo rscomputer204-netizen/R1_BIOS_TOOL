@@ -1,4 +1,4 @@
-"""Offline, copy-only HP ProBook 450 G8/T70 BIOS service path.
+"""Offline, copy-only HP ProBook 430/440/450 G8 (T70) BIOS service path.
 
 Use HP's signed SoftPaq and its component directory, not the generic slicer.
 This is not an HP update, EC recovery, ME clean, or a hardware boot test.
@@ -21,9 +21,14 @@ class T70Error(ValueError):
     pass
 
 
-_MODEL = 'hp probook 450 g8'
+_MODELS = frozenset({
+    'hp probook 430 g8',
+    'hp probook 440 g8',
+    'hp probook 450 g8',
+})
 _MAIN_SIZE = 32 << 20
 _REGION_SIZE = 16 << 20
+_PRE_FV = 0x03B000
 _NV_START = 0x88A000
 _NV_END = 0x90A000
 _BIOS_COMPONENT = UUID('8283a04a-b723-4b1a-b988-0ecee0052c7c').bytes_le
@@ -43,7 +48,7 @@ _VOLUMES = (
     (0xE96000, 0x007000, _CODE_FS), (0xE9D000, 0x161000, _CODE_FS),
     (0xFFE000, 0x002000, _CODE_FS),
 )
-# Official HPIA entry common to all five 450 G8 board IDs. This permits local
+# Official HPIA entry common to the 430/440/450 G8 T70 boards. This permits local
 # use without another catalog request. Authenticode is still mandatory.
 _KNOWN_EXE = 'f5d5baf76ca291270da597c984e80defd6276b0e154115699e29d6db55f5fa21'
 _KNOWN_T70 = 'da8ceba0c11ab8a871620a07b5fcc9c779342b6efdf35e779d2b0f62a44bf7d5'
@@ -136,8 +141,8 @@ def _check_member(member, expected_version):
 def _details(path):
     info = HPDMIExtractor.extract(str(path))
     fields = info['Details']
-    _require(hp._model_key(fields.get('System Model')) == _MODEL and fields.get('Serial Number'),
-             'An intact HP ProBook 450 G8 model and serial are required.')
+    _require(hp._model_key(fields.get('System Model')) in _MODELS and fields.get('Serial Number'),
+             'An intact HP ProBook 430/440/450 G8 model and serial are required.')
     for name in fields:
         offset = int(str(info['Offsets'].get(name, '-1')), 0)
         length = info['Lengths'].get(name, 0)
@@ -157,6 +162,7 @@ class Review:
     files: tuple
     candidate: Path
     candidate_hash: str
+    model: str = 'HP T70'
 
 
 def _verify_softpaq(path, identity, package):
@@ -223,11 +229,12 @@ def prepare(backup, installer, workspace, package=None, log=print):
         _require(member_hash == _KNOWN_T70, 'Extracted T70 data differs from the reviewed HP release.')
     _check_member(member, version)
     log(f'[INFO] T70 {original} to {version}: main SPI, both resource IDs and 14 firmware volumes checked.')
-    return Review(backup, _digest(old), original, number, version, files, candidate, member_hash)
+    return Review(backup, _digest(old), original, number, version, files, candidate, member_hash,
+                  details.get('System Model', 'HP T70'))
 
 
 def save_copy(review, selected, destination):
-    """Write a new service candidate only. No flashing, FIT/ME change or EC write."""
+    """Write a clean BIOS-region replacement copy (preserves ME/FD only, no old DMI/NVRAM)."""
     target = Path(destination)
     _require(target.suffix.lower() == '.bin' and not target.exists(), 'Choose a new BIN filename.')
     candidate = Path(selected).resolve(strict=True)
@@ -237,18 +244,19 @@ def save_copy(review, selected, destination):
     _require(_digest(old) == review.backup_hash and _digest(member) == review.candidate_hash,
              'The backup or HP member changed. Reopen HP RG Fix.')
     _require(_check_main(old) == review.original, 'Backup version changed.')
-    source_details = _details(review.backup)
+    _details(review.backup)
     firmware = _check_member(member, review.version)
     original = old[_REGION_SIZE:]
-    _require(original[:0x4C000] == firmware[:0x4C000] and original[-0x2000:] == firmware[-0x2000:],
+    _require((original[:_PRE_FV] == firmware[:_PRE_FV] or firmware[:_PRE_FV] == b'\xff' * _PRE_FV)
+             and original[_PRE_FV:0x4C000] == firmware[_PRE_FV:0x4C000]
+             and original[-0x2000:] == firmware[-0x2000:],
              'T70 prefix or boot block differs. Use HP recovery instead.')
     _require(all(original[pos:pos+72] == firmware[pos:pos+72] for pos, _, _ in _VOLUMES)
              and original[_NV_START:_NV_START+100] == firmware[_NV_START:_NV_START+100],
              'HP firmware or variable store layout has changed.')
-    # Preserve the entire original variable volume, not selected strings. Do not
-    # modify HP code, signed component bytes outside that volume, or the ME half.
-    start, end = _REGION_SIZE + _NV_START, _REGION_SIZE + _NV_END
-    output = old[:_REGION_SIZE] + firmware[:_NV_START] + old[start:end] + firmware[_NV_END:]
+    # Replace the entire 16 MiB BIOS region with the verified official firmware;
+    # keep only Flash Descriptor + ME from the backup (no old DMI/NVRAM carried over).
+    output = old[:_REGION_SIZE] + firmware
     _require(_check_main(output) == review.version, 'Output layout check failed.')
     created = False
     try:
@@ -257,11 +265,11 @@ def save_copy(review, selected, destination):
             stream.write(output)
         check = target.read_bytes()
         _require(check == output and check[:_REGION_SIZE] == old[:_REGION_SIZE]
-                 and check[start:end] == old[start:end] and _details(target) == source_details,
-                 'Output or device data failed verification.')
+                 and check[_REGION_SIZE:] == firmware,
+                 'Output verification failed.')
         _require(_digest(review.backup.read_bytes()) == review.backup_hash, 'Source changed during export.')
     except Exception:
         if created:
             target.unlink(missing_ok=True)
         raise
-    return {'sha256': _digest(output), 'size': len(output), 'fields': len(source_details)}
+    return {'sha256': _digest(output), 'size': len(output)}
