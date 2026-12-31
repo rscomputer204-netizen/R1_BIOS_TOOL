@@ -99,10 +99,14 @@ def save_session(db, item, imported=False):
         for index, event in enumerate(item['attempts'], 1)))
     if item['kind'] == 'repair':
         stamps = item.get('tool_stamps', {})
-        if (item.get('digest') and not imported and stamps.get('native_decompose')
-                and stamps.get('decompose') == stamps.get('native_decompose')):
+        # Every local repair needs a file identity, even when FIT succeeded
+        # on the first pass. A blank tool stamp never authorizes a retry skip.
+        if item.get('digest') and not imported:
+            tool_stamp = stamps.get('native_decompose') or ''
+            if stamps.get('decompose') != tool_stamp:
+                tool_stamp = ''
             db.execute('INSERT INTO local_fit_identity VALUES (?,?,?)',
-                       (item['id'], item['digest'], stamps['native_decompose']))
+                       (item['id'], item['digest'], tool_stamp))
         db.execute('INSERT INTO repair_details VALUES (?,?,?,?,?)', (
             item['id'], item.get('source'), int(bool(item.get('valid_output'))),
             int(bool(item.get('conflict'))), int(imported)))

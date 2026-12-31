@@ -71,7 +71,7 @@ class SmartRepairDialog(QDialog):
         self.totals = QLabel()
         self.totals.setObjectName('Totals')
         layout.addWidget(self.totals)
-        columns = ['Date', 'Brand', 'ME version', 'Method', 'Result', 'File system', 'Source']
+        columns = ['Last run', 'Runs', 'Brand', 'ME version', 'Method', 'Result', 'File system', 'Source']
         self.table = QTableWidget(0, len(columns))
         self.table.setHorizontalHeaderLabels(columns)
         self.table.verticalHeader().hide()
@@ -152,22 +152,33 @@ class SmartRepairDialog(QDialog):
     def render_page(self, page, data):
         self.page = page
         self.total, outputs, _, self.rows = data
-        self.totals.setText(f'{self.total:,} repairs     /     {outputs:,} outputs')
+        files_label = 'BIOS file' if self.total == 1 else 'BIOS files'
+        outputs_label = 'output' if outputs == 1 else 'outputs'
+        self.totals.setText(f'{self.total:,} {files_label}     /     {outputs:,} {outputs_label}')
         self.table.setRowCount(0)
         self.details.clear()
         self.table.setRowCount(len(self.rows))
         for number, row in enumerate(self.rows):
-            stamp, brand, version, sku, method, result, state, shared, attempts = row
+            stamp, brand, version, sku, method, result, state, shared, runs, _, attempts = row
             date = datetime.fromtimestamp(stamp / 1000).strftime('%Y-%m-%d %H:%M')
             outcome = 'Output created' if result == 'output_reported' else result.title()
-            cells = [date, brand, version, method.replace('_', ' ').title(), outcome,
+            cells = [date, str(runs), brand, version, method.replace('_', ' ').title(), outcome,
                      state.replace('_', ' ').title(), 'Imported' if shared else 'Local']
             for col, text in enumerate(cells):
                 item = QTableWidgetItem(text or '—')
-                if col == 4:
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if col == 5:
                     item.setForeground(QColor('#4de2b1' if result == 'output_reported' else '#ffb16b'))
                 self.table.setItem(number, col, item)
         if self.rows:
+            header = self.table.horizontalHeader()
+            header.setStretchLastSection(False)
+            header.resizeSections(QHeaderView.ResizeMode.ResizeToContents)
+            required = header.length() + self.table.verticalScrollBar().sizeHint().width() + 46
+            limit = int(self.screen().availableGeometry().width() * 0.95)
+            if self.width() < min(required, limit):
+                self.resize(min(required, limit), self.height())
+            header.setStretchLastSection(True)
             self.table.selectRow(0)
             pages = (self.total + exchange.PAGE - 1) // exchange.PAGE
             self.status.setText(f'Page {page + 1} of {pages}')
@@ -179,7 +190,8 @@ class SmartRepairDialog(QDialog):
         number = self.table.currentRow()
         if 0 <= number < len(self.rows):
             row = self.rows[number]
-            lines = [f"SKU: {row[3] or '—'}    |    FIT attempts: {len(row[-1])}"]
+            label = 'Previous FIT attempts' if row[-2] else 'FIT attempts'
+            lines = [f"SKU: {row[3] or '—'}    |    {label}: {len(row[-1])}"]
             for stage, version, outcome, errors in row[-1]:
                 codes = '    Errors: ' + errors if errors != '[]' else ''
                 lines.append(f"FIT {version or '—'}   {stage.replace('_', ' ')}   {outcome.replace('_', ' ')}{codes}")

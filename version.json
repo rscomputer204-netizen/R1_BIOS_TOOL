@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.126",
+    "version": "R1.1.0.127",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated repair_learning.py (def previous_rejection()).\n\u2022 Updated repair_learning_test.py (def LearningTests()).",
-    "date": "2026-12-31 21:03:19"
+    "changelog": "\u2022 Updated repair_exchange.py (def history()).\n\u2022 Updated repair_learning.py (def save_session()).\n\u2022 Updated smart_repair_dialog.py (def SmartRepairDialog()).\n\u2022 Updated repair_exchange_test.py (def ExchangeTests()).\n\u2022 Added new module: smart-repair-grouped.png",
+    "date": "2026-12-31 21:22:40"
 }

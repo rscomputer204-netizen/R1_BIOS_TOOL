@@ -33,7 +33,7 @@ class ExchangeTests(unittest.TestCase):
             {'sku': 'Corporate LP', 'version': '15.0.23.1706', 'chipset': 'TGP-LP', 'serial': 'SECRET_SERIAL'})
         self.tools = [(400, '105. FIT v15.0.35.1951/fit.exe'), (300, '104. FIT v15.0.30.1716/fit.exe')]
 
-    def record(self):
+    def record(self, digest=None):
         @learning.observe_repair
         def run(path, meta):
             learning.method('native_fit')
@@ -48,7 +48,7 @@ class ExchangeTests(unittest.TestCase):
             learning.verification(dict(fs_state='Configured', version='15.0.55.2751',
                                        is_valid_me=True, sku='Corporate LP'))
             return {'success': True}
-        run('PRIVATE_PATH', {}, learning_profile=self.profile, learning_source='a' * 32)
+        run('PRIVATE_PATH', {}, learning_profile=self.profile, learning_source='a' * 32, learning_digest=digest)
         self.assertTrue(self.writer.flush(3))
 
     def export(self):
@@ -138,6 +138,28 @@ class ExchangeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             exchange.export_data(self.package)
         self.assertFalse(self.package.exists())
+
+    def test_history_groups_exact_content_not_version(self):
+        for digest in ('1' * 64, '1' * 64, '2' * 64):
+            self.record(digest)
+        total, outputs, _, rows = exchange.history()
+        self.assertEqual((total, outputs), (2, 2))
+        self.assertEqual(sorted(row[8] for row in rows), [1, 2])
+        self.record()  # Same sample but two full hashes: do not guess.
+        self.assertEqual(exchange.history()[0], 3)
+
+    def test_history_links_legacy_and_keeps_previous_attempts(self):
+        self.record()
+        self.record('1' * 64)
+        with exchange.database() as db:
+            cached = learning._new('repair', self.profile)
+            cached.update(digest='1' * 64, result='output_reported', started_ms=cached['started_ms'] + 1000)
+            learning.save_session(db, cached)
+        total, outputs, _, rows = exchange.history()
+        self.assertEqual((total, outputs), (1, 1))
+        self.assertEqual(rows[0][8], 3)
+        self.assertTrue(rows[0][9])
+        self.assertEqual(len(rows[0][-1]), 3)
 
     def test_settings_and_history_panel(self):
         from PySide6.QtWidgets import QApplication

@@ -39,21 +39,57 @@ FROM sessions s LEFT JOIN repair_details d ON s.id=d.session_id
 WHERE s.kind='repair' ORDER BY s.started_ms DESC, s.id"""
 
 
+# Group only the dashboard. Raw attempts and learning evidence are independent
+# of the latest result, which may be a cache hit without any new attempts.
+_HISTORY = """
+WITH repairs AS (
+    SELECT s.id, s.started_ms, s.profile_key, s.result, d.sample,
+           COALESCE(d.imported, 0) AS imported, i.digest
+    FROM sessions s
+    LEFT JOIN repair_details d ON s.id=d.session_id
+    LEFT JOIN local_fit_identity i ON s.id=i.session_id
+    WHERE s.kind='repair'
+), known AS (
+    SELECT imported, profile_key, sample, MIN(digest) AS matched
+    FROM repairs WHERE digest IS NOT NULL AND sample IS NOT NULL
+    GROUP BY imported, profile_key, sample
+    HAVING COUNT(DISTINCT digest)=1
+), identities AS (
+    SELECT r.*, COALESCE(r.digest, k.matched, 'session:' || r.id) AS file_key
+    FROM repairs r LEFT JOIN known k USING (imported, profile_key, sample)
+), ranked AS (
+    SELECT *, ROW_NUMBER() OVER by_date AS position,
+           COUNT(*) OVER by_file AS runs,
+           FIRST_VALUE(id) OVER (
+               PARTITION BY imported, file_key
+               ORDER BY EXISTS(SELECT 1 FROM attempts a WHERE a.session_id=identities.id) DESC,
+                        started_ms DESC, id DESC
+           ) AS evidence_id
+    FROM identities
+    WINDOW by_file AS (PARTITION BY imported, file_key),
+           by_date AS (by_file ORDER BY started_ms DESC, id DESC)
+)
+SELECT s.*, r.imported, r.runs, r.evidence_id, COUNT(*) OVER () AS total,
+       SUM(s.result='output_reported') OVER () AS outputs, SUM(r.imported) OVER () AS imported_count
+FROM ranked r JOIN sessions s ON s.id=r.id WHERE r.position=1
+ORDER BY s.started_ms DESC, s.id LIMIT ? OFFSET ?
+"""
+
+
 def history(page=0):
     with database() as db:
-        total, outputs, imported = db.execute("""
-            SELECT COUNT(*), SUM(s.result='output_reported'), SUM(d.imported)
-            FROM sessions s LEFT JOIN repair_details d ON s.id=d.session_id
-            WHERE s.kind='repair'""").fetchone()
         rows = []
-        for row in db.execute(_QUERY + ' LIMIT ? OFFSET ?', (PAGE, page * PAGE)):
+        total = outputs = imported = 0
+        for row in db.execute(_HISTORY, (PAGE, page * PAGE)):
+            total, outputs, imported = row['total'], row['outputs'], row['imported_count']
             profile = json.loads(row['profile_json'])
             attempts = db.execute('SELECT stage, tool_version, outcome, error_codes FROM attempts '
-                                  'WHERE session_id=? ORDER BY sequence', (row['id'],)).fetchall()
+                                  'WHERE session_id=? ORDER BY sequence', (row['evidence_id'],)).fetchall()
             rows.append((row['started_ms'], profile.get('brand', ''), profile.get('version', ''),
                          profile.get('sku', ''), row['method'], row['result'], row['verification'],
-                         bool(row['imported']), [tuple(a) for a in attempts]))
-        return total, outputs or 0, imported or 0, rows
+                         bool(row['imported']), row['runs'], row['evidence_id'] != row['id'],
+                         [tuple(a) for a in attempts]))
+        return total, outputs, imported, rows
 
 
 def _record(db, row):
