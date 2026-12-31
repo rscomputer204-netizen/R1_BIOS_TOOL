@@ -5250,6 +5250,7 @@ class BiosServiceTool(QMainWindow):
     loading_signal = Signal(bool, str, float) # (show/hide, text, estimate)
     task_finished_signal = Signal()
     hex_data_signal = Signal(object)
+    repair_output_ready = Signal(str, object)
     module_buttons_signal = Signal(dict)
     overlay_log_signal = Signal(str)
     status_text_signal = Signal(str)
@@ -5507,6 +5508,7 @@ class BiosServiceTool(QMainWindow):
         
         # Connect data signals after UI setup ensures models exist
         self.hex_data_signal.connect(self._on_hex_data_received)
+        self.repair_output_ready.connect(self._load_repair_for_save)
         self.module_buttons_signal.connect(self.enable_module_buttons)
         self.dmi_update_signal.connect(self._on_dmi_update)
         self.dmi_details_signal.connect(self._on_dmi_details_update)
@@ -7928,10 +7930,6 @@ class BiosServiceTool(QMainWindow):
             
         self.terminal.verticalScrollBar().setValue(self.terminal.verticalScrollBar().maximum())
         
-        # MONITOR FOR AUTO-SAVE TRIGGER
-        if "[INFO] [SUCCESS] Full CSME Clean Completed!" in message:
-            self.start_auto_save_countdown()
-
     @Slot(int)
     def initiate_loader_stop(self, delay_ms=800):
         """Schedules the loading overlay to stop with a snappier feel.
@@ -8276,22 +8274,19 @@ class BiosServiceTool(QMainWindow):
                 f"{os.path.basename(repaired_path)}"
             )
 
-            # Reload hex view with the fixed file
-            self.current_bios_file = repaired_path
-            self.last_repaired_file = repaired_path
-            self.log_to_terminal("[INFO] Reloading hex view with repaired data...")
+            # Schedule Save As from the loaded output, not from a terminal string.
             try:
-                with open(repaired_path, "rb") as f:
-                    self.hex_data_signal.emit(f.read())
-            except Exception as e:
-                self.log_to_terminal(f"[ERROR] Hex reload failed: {e}")
+                repaired_data = Path(repaired_path).read_bytes()
+            except OSError as exc:
+                self.log_to_terminal(f"[ERROR] Hex reload failed: {exc}")
+                return
+            if not repaired_data:
+                self.log_to_terminal("[ERROR] Repair output is empty. Save cancelled.")
+                return
+            self.repair_output_ready.emit(str(repaired_path), repaired_data)
 
-            # Set skip flag to prevent loop on auto-reload
-            self.skip_auto_repair = True
-            
             if result.get('runtime_only'):
                 return
-            # Trigger auto-save countdown
             success_msg = (
                 "<font color='#00ff41'><b>[INFO] [SUCCESS] Full CSME Clean Completed! ✅</b></font><br>"
                 "<font color='#00ff41'><b>[INFO] STATUS: Manufacturing Mode: Disabled ✅</b></font>"
@@ -10644,6 +10639,23 @@ class BiosServiceTool(QMainWindow):
 
 
     @Slot(int)
+    @Slot(str, object)
+    def _load_repair_for_save(self, path, data):
+        """Refresh the active hex view and start the Save As timer on the UI thread."""
+        if self._surface_locked():
+            return
+        self.current_bios_file = path
+        self.last_repaired_file = path
+        self.skip_auto_repair = True
+        self.log_to_terminal("[INFO] Reloading hex view with repaired data...")
+        try:
+            self._on_hex_data_received(data)
+        except Exception as exc:
+            self.log_to_terminal(f"[ERROR] Hex reload failed: {exc}")
+            return
+        self._pending_repair_save = path
+        self.start_auto_save_countdown()
+
     def start_auto_save_countdown_with_delay(self, seconds=4):
         """Starts the auto-save countdown with a specific duration."""
         if self._surface_locked():
@@ -10672,8 +10684,11 @@ class BiosServiceTool(QMainWindow):
             self.btn_save.setText("SAVE")
             self.btn_save.setToolTip(t("btn_save", "SAVE CHANGES"))
             self.btn_save.setStyleSheet("") # Reset to default toolbar style
-            # Trigger the save dialog
-            self.save_bios_changes()
+            # Do not open a delayed Save As dialog for a different BIOS.
+            pending = getattr(self, '_pending_repair_save', None)
+            self._pending_repair_save = None
+            if pending is None or self.current_bios_file == pending:
+                self.save_bios_changes()
         else:
             self.btn_save.setText(f"SAVE ({self.auto_save_countdown}s)")
             self.btn_save.setToolTip(f"SAVE ({self.auto_save_countdown}s)")
@@ -10681,6 +10696,7 @@ class BiosServiceTool(QMainWindow):
 
     def save_bios_changes(self):
         # Stop auto-save if user clicks manually or timer triggered
+        self._pending_repair_save = None
         if self._surface_locked():
             return
         if self.is_auto_saving:

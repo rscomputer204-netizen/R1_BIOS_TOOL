@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.124",
+    "version": "R1.1.0.125",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 fit_automator: Strengthened decompiled layout verification and safety gates.\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated repair_learning.py (def save_session()).\n\u2022 Updated smart_repair_engine.py (def run_surgical_modern_repair()).\n\u2022 Updated repair_learning_test.py (def LearningTests()).",
-    "date": "2026-12-31 20:36:20"
+    "changelog": "\u2022 main: Updated main UI workflows, background timers, and terminal logging.",
+    "date": "2026-12-31 20:49:27"
 }
