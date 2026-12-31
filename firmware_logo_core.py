@@ -4,6 +4,7 @@ Image decoding, file/section access, expansion limits and cancellation are commo
 Each OEM scanner supplies identity checks, image regions and suggested uses.
 """
 from dataclasses import dataclass
+import hashlib
 import lzma
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ class ScanResult:
     images: tuple[Logo, ...]
     volumes: int
     warnings: tuple[str, ...]
+    source_digest: str = ''
 
     @property
     def logos(self):
@@ -492,7 +494,8 @@ class FirmwareImageScanner:
         self.visit(data)
         self.check()
         self.images.sort(key=lambda image: self.categories.index(image.category))
-        return ScanResult(model, len(data), tuple(self.images), self.volumes, tuple(sorted(self.warnings)))
+        return ScanResult(model, len(data), tuple(self.images), self.volumes, tuple(sorted(self.warnings)),
+                          hashlib.sha256(data).hexdigest())
 
     def scan_file(self, path) -> ScanResult:
         """Read a single regular file and reject a backup changed during the read."""
@@ -511,3 +514,109 @@ class FirmwareImageScanner:
                 or after.st_size != before.st_size):
             raise ScanError('Backup changed while reading. Please scan it again.')
         return self.scan(data)
+
+
+class GenericArtworkScanner(FirmwareImageScanner):
+    """Brand-neutral gallery; an image match alone does not identify its use."""
+    brand = 'Generic'
+    categories = ('Boot logo', 'Unknown')
+
+    def identify(self, data):
+        return 'Unidentified manufacturer'
+
+    def regions(self, kind, slot, base, body, sections):
+        if kind == 2 and any(tag == 0x15 and len(part) <= 128 and
+                             bytes(part).decode('utf-16-le', errors='replace').strip('\0 ').lower()
+                             in ('logo', 'boot logo', 'custom logo', 'bootlogo') for tag, _, _, part in sections):
+            for tag, offset, _, part in sections:
+                if tag == 0x19:
+                    yield base + offset, base + offset + len(part), ('Boot logo', 'Boot logo', 'Firmware label')
+
+    def classify(self, picture, hint):
+        return hint or ('Unknown', 'Image', 'Use not identified')
+
+
+def _art_slots(data):
+    """Only an entire plain, data-only FV. No SPI/capsule slicing or loose-byte matches."""
+    error = 'Cannot save this layout. Only standalone uncompressed BMP artwork volumes are supported.'
+    volume = _volume(data, 0)
+    if (not volume or data[40:44] != b'_FVH' or volume[1] != len(data)
+            or data[:16] != bytes(16) or data[52:54] != bytes(2)):
+        raise ValueError(error)
+    pos, end, erased = volume
+    slots = {}
+    for kind, slot, base, body in _files(data, volume):
+        if kind != 2 or base != pos + 24 or data[pos+19] != 0:
+            raise ValueError(error)
+        sections = _sections(body)
+        if not sections:
+            raise ValueError(error)
+        for tag, offset, _, part in sections:
+            if tag == 0x15 and 2 <= len(part) <= 256 and len(part) % 2 == 0:
+                continue
+            if (tag != 0x19 or len(part) < 54 or part[:2] != b'BM'
+                    or int.from_bytes(part[2:6], 'little') != len(part)
+                    or struct.unpack_from('<II', part, 10) != (54, 40)):
+                raise ValueError(error)
+            w, h, planes, bits, codec = struct.unpack_from('<iiHHI', part, 18)
+            stride = (w * 3 + 3) & ~3
+            if (planes != 1 or bits != 24 or codec or not 0 < w <= 4096 or not 0 < abs(h) <= 4096
+                    or w * abs(h) > 4 * _MIB or 54 + stride * abs(h) != len(part)):
+                raise ValueError(error)
+            digest = hashlib.sha256(part).hexdigest()
+            slots.setdefault(digest, []).append((base + offset, w, h, stride))
+        pos = (base + len(body) + 7) & ~7
+    if not slots or pos > end or data.count(bytes([erased]), pos) != end - pos:
+        raise ValueError(error)
+    return slots
+
+
+def prepare_artwork_copy(data, result, edits):
+    """Validate all edits and build the exact output before requesting a destination."""
+    if not edits or hashlib.sha256(data).hexdigest() != result.source_digest:
+        raise ValueError('No edits, or the source has changed. Scan the file again.')
+    for row in edits:
+        image = result.images[row]
+        if image.compression != 'Uncompressed':
+            raise ValueError(f'Image {row + 1} is stored with {image.compression} compression. '
+                             'It can be exported as a picture, but not saved back into firmware.')
+        if image.format != 'BMP' or image.bits != 24:
+            raise ValueError(f'Image {row + 1} is not a 24-bit BMP in the source firmware. '
+                             'The firmware writer does not support this image format.')
+    slots = _art_slots(data)
+    out = bytearray(data)
+    for row, replacement in edits.items():
+        original = result.images[row]
+        matches = slots.get(original.sha256, ())
+        if original.compression != 'Uncompressed' or len(matches) != 1:
+            raise ValueError('The edited image is compressed or has no unique writable artwork slot.')
+        offset, w, h, stride = matches[0]
+        if (w, abs(h)) != (replacement.width, replacement.height):
+            raise ValueError('Artwork dimensions have changed.')
+        bgr = replacement.as_image().convert('RGB').tobytes('raw', 'BGR')
+        for y in range(abs(h)):
+            start = offset + 54 + (y if h < 0 else abs(h) - 1 - y) * stride
+            out[start:start+w*3] = bgr[y*w*3:(y+1)*w*3]
+    if out == data:
+        raise ValueError('The edited pixels are identical to the original.')
+    _art_slots(out)
+    return out
+
+
+def write_new_artwork_copy(out, path):
+    """Write only to a new destination, never overwrite an existing backup."""
+    destination = Path(path)
+    with destination.open('xb') as stream:
+        try:
+            if stream.write(out) != len(out):
+                raise OSError('Incomplete write')
+            stream.flush()
+            os.fsync(stream.fileno())
+        except OSError:
+            stream.close()
+            destination.unlink(missing_ok=True)
+            raise
+
+
+def save_artwork_copy(data, result, edits, path):
+    write_new_artwork_copy(prepare_artwork_copy(data, result, edits), path)

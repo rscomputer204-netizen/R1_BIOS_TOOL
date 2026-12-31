@@ -86,6 +86,80 @@ def hp(data):
 
 
 class LogoScannerTests(unittest.TestCase):
+    def test_generic_gallery_save_as_round_trip(self):
+        from hp_logo_preview import GenericLogoPreview
+        from PySide6.QtWidgets import QFileDialog
+
+        app = QApplication.instance() or QApplication([])
+        source = container(resource(OTHER, picture('blue'), 'Logo'))
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
+            directory = Path(folder)
+            original = directory / 'backup.bin'
+            original.write_bytes(source)
+            replacement = directory / 'custom.bmp'
+            replacement.write_bytes(picture('red'))
+            output = directory / 'changed.bin'
+            dialog = GenericLogoPreview(path=original)
+            self.addCleanup(dialog.reject)
+            for _ in range(120):
+                if dialog.result is not None:
+                    break
+                QTest.qWait(20)
+            self.assertEqual(dialog.choices.count(), 1)
+            self.assertFalse(dialog.save_copy.isEnabled())
+            with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(replacement), '')):
+                dialog.change.click()
+            self.assertTrue(dialog.save_copy.isEnabled())
+            with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(output), '')):
+                dialog.save_copy.click()
+            self.assertTrue(output.is_file(), dialog.notice.text())
+            result = dialog.read_backup(output, cancelled=lambda: False, progress=lambda _: None)
+            self.assertEqual(result.images[0].rgb, bytes((255, 0, 0)) * 106 * 138)
+            self.assertEqual(original.read_bytes(), source)
+            self.assertEqual(output.stat().st_size, len(source))
+            with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(original), '')):
+                dialog.save_copy.click()
+            self.assertEqual(original.read_bytes(), source)
+            self.assertIn('already exists', dialog.notice.text())
+            app.processEvents()
+
+    def test_save_refuses_compressed_wrapped_and_ambiguous_without_output(self):
+        from firmware_logo_core import GenericArtworkScanner, save_artwork_copy
+
+        first = resource(OTHER, picture(), 'Logo')
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
+            output = Path(folder) / 'not-created.bin'
+            for source in (compressed(container(first)), b'wrapper' + container(first), container(first, first)):
+                report = GenericArtworkScanner(lambda: False, lambda _: None).scan(source)
+                with self.assertRaises(ValueError):
+                    save_artwork_copy(source, report, {0: report.images[0]}, output)
+                self.assertFalse(output.exists())
+
+    def test_compressed_logo_reports_reason_before_save_as(self):
+        from hp_logo_preview import GenericLogoPreview
+        from PySide6.QtWidgets import QFileDialog
+
+        app = QApplication.instance() or QApplication([])
+        source = compressed(container(resource(OTHER, picture('blue'), 'Logo')))
+        dialog = GenericLogoPreview(data=source)
+        self.addCleanup(dialog.reject)
+        for _ in range(120):
+            if dialog.result is not None:
+                break
+            QTest.qWait(20)
+        self.assertEqual(dialog.choices.count(), 1)
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
+            custom = Path(folder) / 'custom.bmp'
+            custom.write_bytes(picture('red'))
+            with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(custom), '')):
+                dialog.change.click()
+            with patch.object(QFileDialog, 'getSaveFileName') as choose_destination:
+                dialog.save_copy.click()
+                choose_destination.assert_not_called()
+            self.assertIn('LZMA', dialog.notice.text())
+            self.assertEqual(list(Path(folder).iterdir()), [custom])
+        app.processEvents()
+
     def test_same_size_boot_and_battery_are_separate_purposes(self):
         logo = picture()
         backup = hp(container(resource(BATTERY, picture('white')), resource(LOGO, logo, 'Logo')))

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
+from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
 
@@ -122,6 +123,14 @@ class LibraryChecks:
         self.assertTrue(dialog.auto_btn.isEnabled())
         return dialog
 
+    def choose_saved_in_extractor(self):
+        dialog = self.extractor()
+        self.assertIsNone(dialog.selected_file)
+        if not dialog.saved_btn.isHidden():
+            dialog.saved_btn.click()
+            self.wait(lambda: dialog._stop is None)
+        return dialog
+
     def open_rg_catalog(self):
         dialog = self.extractor()
         pane = dialog.library
@@ -213,14 +222,40 @@ class LibraryChecks:
         dialog = self.extractor()
         self.assertIsNone(dialog.selected_file)
         self.assertFalse(dialog.extract_btn.isEnabled())
-        self.assertEqual(dialog.auto_btn.text(), 'AUTO LOAD LATEST')
+        self.assertEqual(dialog.auto_btn.text(), 'Load Latest')
         self.search.assert_not_called()
         self.request.assert_not_called()
 
-    def test_older_preloads_and_latest_override_is_temporary(self):
+    def test_open_with_saved_package_does_nothing_until_load_latest_clicked(self):
+        self.download(self.picker())
+        self.search.reset_mock()
+        self.request.reset_mock()
+        self.publisher.reset_mock()
+        dialog = self.extractor()
+        dialog.show()
+        self.app.processEvents()
+        self.assertFalse(dialog.saved_btn.isHidden())
+        self.assertFalse(dialog.auto_btn.isDefault())
+        self.assertIsNot(dialog.focusWidget(), dialog.auto_btn)
+        QTest.keyClick(dialog, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertTrue(dialog.isVisible())
+        self.assertIsNone(dialog._stop)
+        self.assertIsNone(dialog.selected_file)
+        self.assertFalse(dialog.extract_btn.isEnabled())
+        self.search.assert_not_called()
+        self.request.assert_not_called()
+        self.publisher.assert_not_called()
+        QTest.mouseClick(dialog.auto_btn, Qt.MouseButton.LeftButton)
+        self.wait(lambda: dialog._stop is None)
+        self.assertEqual(dialog.auto_package, self.current)
+        self.search.assert_called_once()
+        self.request.assert_called_once()
+
+    def test_chosen_saved_version_and_latest_override_is_temporary(self):
         self.download(self.picker())
         self.target.select()
-        dialog = self.extractor()
+        dialog = self.choose_saved_in_extractor()
         self.assertEqual(dialog.auto_package, self.older)
         self.assertEqual(Path(dialog.selected_file).name, self.expected_filename)
         self.assertIn(f'Saved {self.brand} BIOS', dialog.status.text())
@@ -236,7 +271,7 @@ class LibraryChecks:
         self.assertEqual(dialog.auto_package, self.current)
         self.assertFalse(first_copy.exists())
         dialog.reject()
-        self.assertEqual(self.extractor().auto_package, self.older)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.older)
 
     def test_last_successful_choice_survives_failed_or_repeat_downloads(self):
         picker = self.picker()
@@ -245,7 +280,7 @@ class LibraryChecks:
         self.download(picker, 0)
         self.request.side_effect = lambda url: io.BytesIO(b'invalid!')
         self.download(picker, success=False)
-        self.assertEqual(self.extractor().auto_package, self.current)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.current)
 
     def test_cancel_or_changed_target_discards_a_verified_but_pending_download(self):
         self.download(self.picker())
@@ -269,19 +304,19 @@ class LibraryChecks:
                     self.target.select()
                 self.assertTrue(picker.stop.is_set())
                 self.assertFalse(staging.exists())
-                self.assertEqual(self.extractor().auto_package, self.older)
+                self.assertEqual(self.choose_saved_in_extractor().auto_package, self.older)
 
     def test_model_only_and_different_targets(self):
         self.target.select(board='')
         self.download(self.picker())
         self.target.select(board='', model=self.catalog_model)
-        self.assertEqual(self.extractor().auto_package, self.older)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.older)
         self.target.select(model='')
-        self.assertEqual(self.extractor().auto_package, self.older)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.older)
         self.target.select(board='854B')
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.target.select(model=self.model + ' x360')
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
 
     def test_no_dmi_cannot_preload_an_existing_selection(self):
         self.download(self.picker())
@@ -297,30 +332,30 @@ class LibraryChecks:
         self.download(self.picker())
         cached = cache._root(self.brand) / self.board / (self.older.digest + '.exe')
         self.publisher.side_effect = hp.HPError('Invalid publisher')
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.publisher.side_effect = None
         cached.write_bytes(b'x' * self.older.size)
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         cached.unlink()
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         (cached.parent / 'selection.json').write_text('{')
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.assertEqual(self.request.call_count, 1)
 
     def test_manual_file_replaces_preload_without_changing_saved_choice(self):
         self.download(self.picker())
-        dialog = self.extractor()
+        dialog = self.choose_saved_in_extractor()
         local = self.folder / 'manual.exe'
         local.write_bytes(b'Manual')
         dialog.drop_zone.file_dropped.emit(str(local))
         self.assertEqual(dialog.selected_file, str(local))
         self.assertIsNone(dialog.auto_package)
         self.assertIsNone(dialog.auto_source)
-        self.assertEqual(self.extractor().auto_package, self.older)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.older)
 
     def test_changed_target_cannot_accept_a_preload(self):
         self.download(self.picker())
-        dialog = self.extractor()
+        dialog = self.choose_saved_in_extractor()
         self.target.select(board='854B')
         dialog.accept()
         self.assertFalse(dialog.result())
@@ -343,7 +378,7 @@ class HpBiosFlow(LibraryChecks, unittest.TestCase):
         record = json.loads(path.read_bytes())
         record.pop('brand')
         path.write_text(json.dumps(record), encoding='utf-8')
-        self.assertEqual(self.extractor().auto_package, self.older)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.older)
 
 
 @unittest.skipUnless(os.name == 'nt', 'The official package downloader requires Windows')
@@ -361,26 +396,26 @@ class DellBiosFlow(LibraryChecks, unittest.TestCase):
         self.assertFalse(cache._root('HP').exists())
         self.assertIsNone(cache.saved_selection(hp.Identity(self.board, ''), brand='HP'))
         self.target.select(board='')
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.target.select()
         self.target._bios_dmi_source[1]['DellLookupConflict'] = True
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
 
     def test_common_dell_release_is_limited_to_catalog_ids(self):
         self.target.select(board='')
         self.search.return_value = ('0A20 / 0A21', [self.catalog_model], [self.current, self.older])
         self.download(self.picker())
-        self.assertEqual(self.extractor().auto_package, self.older)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.older)
         self.target.select(board='0A21', model='')
-        self.assertEqual(self.extractor().auto_package, self.older)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.older)
         self.target.select(board='0A22')
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.target.select()
         self.search.return_value = (self.board, [self.catalog_model], [self.current, self.older])
         self.download(self.picker(), 0)
-        self.assertEqual(self.extractor().auto_package, self.current)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.current)
         self.target.select(board='0A21')
-        self.assertEqual(self.extractor().auto_package, self.older)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.older)
 
     def test_bad_dell_metadata_does_not_load_or_download(self):
         self.download(self.picker())
@@ -391,7 +426,7 @@ class DellBiosFlow(LibraryChecks, unittest.TestCase):
                 record = json.loads(original)
                 record['package'][field] = value
                 path.write_text(json.dumps(record), encoding='utf-8')
-                self.assertIsNone(self.extractor().selected_file)
+                self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.assertEqual(self.request.call_count, 1)
 
 
@@ -415,7 +450,7 @@ class LenovoBiosFlow(LibraryChecks, unittest.TestCase):
         self.assertIn('Current catalog release only', picker.models.text())
         self.download(picker, 0)
         self.target.select(bios_id='N24ET75W')
-        dialog = self.extractor()
+        dialog = self.choose_saved_in_extractor()
         self.assertEqual(dialog.auto_package, self.current)
         self.assertEqual(Path(dialog.selected_file).name, self.current.filename)
         self.assertIn('Machine Type 20L5', dialog.status.text())
@@ -428,21 +463,21 @@ class LenovoBiosFlow(LibraryChecks, unittest.TestCase):
         for bios_id in ('N2XET70W', 'ABCN10WW', ''):
             with self.subTest(bios_id=bios_id):
                 self.target.select(bios_id=bios_id)
-                self.assertIsNone(self.extractor().selected_file)
+                self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.target.select()
         self.target._bios_dmi_source[1]['LenovoLookupFamilies'] = ['ABCN']
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.target.select()
         self.target._bios_dmi_source[1]['Details']['MTM'] = '20L6-ABCDEF'
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.assertEqual(self.request.call_count, 1)
 
     def test_machine_only_does_not_authorize_a_different_family_or_brand(self):
         self.target.select(model='', bios_id='')
         self.download(self.picker(), 0)
-        self.assertEqual(self.extractor().auto_package, self.current)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.current)
         self.target.select(bios_id='N2XET70W')
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.assertFalse(cache._root('HP').exists())
         self.assertFalse(cache._root('Dell').exists())
 
@@ -450,13 +485,13 @@ class LenovoBiosFlow(LibraryChecks, unittest.TestCase):
         self.target.select(board='')
         self.search.return_value = ('20L5 / 20L6', [self.catalog_model], [self.current])
         self.download(self.picker(), 0)
-        self.assertEqual(self.extractor().auto_package, self.current)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.current)
         self.target.select(board='20L6')
-        self.assertEqual(self.extractor().auto_package, self.current)
+        self.assertEqual(self.choose_saved_in_extractor().auto_package, self.current)
         self.target.select(board='20L7')
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.target.select(board='', bios_id='')
-        self.assertIsNone(self.extractor().selected_file)
+        self.assertIsNone(self.choose_saved_in_extractor().selected_file)
 
     def test_invalid_saved_metadata_stays_empty_without_a_new_request(self):
         self.download(self.picker(), 0)
@@ -470,5 +505,5 @@ class LenovoBiosFlow(LibraryChecks, unittest.TestCase):
                 record = json.loads(original)
                 record['package'][field] = value
                 path.write_text(json.dumps(record), encoding='utf-8')
-                self.assertIsNone(self.extractor().selected_file)
+                self.assertIsNone(self.choose_saved_in_extractor().selected_file)
         self.assertEqual(self.request.call_count, 1)

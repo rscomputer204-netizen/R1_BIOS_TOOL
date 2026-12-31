@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.120",
+    "version": "R1.1.0.121",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u00e2\u20ac\u00a2 fit_tool_finder: Enhanced Intel Flash Image Tool finder ranking and launching engine.\n\u00e2\u20ac\u00a2 main: Updated main UI workflows, background timers, and terminal logging.\n\u00e2\u20ac\u00a2 Updated hp_t70.py (def T70Error()).\n\u00e2\u20ac\u00a2 Updated hp_t70_test.py (def T70Checks()).\n\u00e2\u20ac\u00a2 csme_picker.py: Updated native CSME Analyzer engine and firmware metadata parser.\n\u00e2\u20ac\u00a2 R1-CSME-Picker.png: Updated native CSME Analyzer engine and firmware metadata parser. (vR1.1.0.119)",
-    "date": "2026-12-30 23:36:52"
+    "changelog": "\u2022 extractor_dialog.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated firmware_logo_core.py (def ScanResult()).\n\u2022 Updated hp_logo_preview.py (def _LogoPreview()).\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated hp_bios_cache_test.py (def LibraryChecks()).\n\u2022 Updated hp_logo_scanner_test.py (def LogoScannerTests()).",
+    "date": "2026-12-31 11:19:35"
 }

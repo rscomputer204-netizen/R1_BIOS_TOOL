@@ -1,4 +1,4 @@
-"""HP, Lenovo, Dell, ASUS, Acer and Surface galleries. Only preview and standalone pictures are editable."""
+"""Firmware artwork galleries with separate image export and edited-copy actions."""
 from collections import Counter
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -14,7 +14,9 @@ from PySide6.QtWidgets import (
 )
 
 from hp_logo_images import Replacement, export_picture, fit_replacement
-from firmware_logo_core import ScanCancelled, ScanError
+from firmware_logo_core import (
+    GenericArtworkScanner, MAX_INPUT, ScanCancelled, ScanError, prepare_artwork_copy, write_new_artwork_copy,
+)
 from hp_logo_scanner import CATEGORIES as HP_CATEGORIES, scan_file, scan_hp_logos
 from lenovo_logo_scanner import (
     CATEGORIES as LENOVO_CATEGORIES, scan_file as scan_lenovo_file, scan_lenovo_logos,
@@ -222,6 +224,7 @@ class _LogoPreview(QDialog):
         if path is not None and data is not None:
             raise ValueError('Choose either a backup path or the loaded BIOS, not both.')
         self._snapshot = bytes(data) if data is not None else None
+        self._source_path = None
         self.setObjectName(self.brand.lower() + 'Logo')
         style = _STYLE.replace('#hpLogo', '#' + self.objectName())
         self.setStyleSheet(style)
@@ -254,7 +257,7 @@ class _LogoPreview(QDialog):
         brand = QHBoxLayout()
         brand.addWidget(_label('R1  /  FIRMWARE TOOLS', 'kicker'))
         brand.addStretch()
-        brand.addWidget(_label('BIOS READ ONLY', 'badge'))
+        brand.addWidget(_label('ORIGINAL READ ONLY', 'badge'))
         layout.addLayout(brand)
         info = QHBoxLayout()
         info.addWidget(_label(f'{self.brand} Logos & Icons', 'heading'))
@@ -413,6 +416,10 @@ class _LogoPreview(QDialog):
         self.save = _button('Save image…', self._save_image, style='export')
         self.save.setToolTip('Save the displayed image to a new file. The backup is not changed.')
         actions.addWidget(self.save)
+        self.save_copy = _button('Save', self._save_copy, style='action')
+        self.save_copy.setToolTip('Save the edited firmware to a new file (supported artwork volumes only).')
+        self.save_copy.setEnabled(False)
+        actions.addWidget(self.save_copy)
         right.addLayout(actions)
         columns.addLayout(right, 1)
         layout.addLayout(columns, 1)
@@ -423,6 +430,7 @@ class _LogoPreview(QDialog):
         self._stop_animation()
         self.result = None
         self._pictures.clear()
+        self.save_copy.setEnabled(False)
         self._labels.clear()
         self._copies.clear()
         self._filter = None
@@ -459,6 +467,7 @@ class _LogoPreview(QDialog):
 
     def scan_path(self, path):
         if self._snapshot is None:
+            self._source_path = Path(path).resolve()
             self._start_scan(Path(path))
 
     def _start_scan(self, source):
@@ -504,7 +513,7 @@ class _LogoPreview(QDialog):
         self._notice()
         if not result.images:
             return
-        self.hint.setText('Uses are estimates. Changes are for preview and image export only. The BIOS stays unchanged.')
+        self.hint.setText('Save writes a new copy for supported artwork volumes. The original stays unchanged.')
         seen = Counter()
         for row, picture in enumerate(result.images):
             digest = picture.sha256
@@ -605,6 +614,7 @@ class _LogoPreview(QDialog):
 
     def _select(self, row):
         self._stop_animation()
+        self.save_copy.setEnabled(bool(self._pictures))
         if not self.result or not 0 <= row < len(self.result.images):
             return
         self._notice()
@@ -769,6 +779,31 @@ class _LogoPreview(QDialog):
         self._labels.pop(row, None)
         self._changed(row)
 
+    def _save_copy(self):
+        if not self.result or not self._pictures:
+            return
+        source = self._source_path
+        suggested = source.with_name(source.stem + '_logo' + source.suffix) if source else 'firmware_logo.bin'
+        try:
+            data = self._snapshot
+            if data is None:
+                if source is None or source.stat().st_size != self.result.size:
+                    raise ValueError('Source changed. Scan the backup again.')
+                with source.open('rb') as stream:
+                    data = stream.read(min(self.result.size, MAX_INPUT) + 1)
+            output = prepare_artwork_copy(data, self.result, self._pictures)
+            path, _ = QFileDialog.getSaveFileName(self, 'Save edited firmware as', str(suggested),
+                                                  'Firmware copy (*.bin *.rom *.fv *.fd);;All files (*)')
+            if not path:
+                return
+            write_new_artwork_copy(output, path)
+        except FileExistsError:
+            self._notice('File already exists. Choose a new filename.')
+        except (ValueError, OSError) as exc:
+            self._notice(str(exc))
+        else:
+            self._notice(f'Edited copy saved: {path}')
+
     def _save_image(self):
         row = self.choices.currentRow()
         if not self.result or row < 0:
@@ -840,6 +875,20 @@ class _LogoPreview(QDialog):
         self._stop_animation()
         self._stop_scan()
         super().done(result)
+
+
+class GenericLogoPreview(_LogoPreview):
+    brand = 'Generic'
+    categories = GenericArtworkScanner.categories
+    quick_filters = ('Boot logo',)
+
+    @staticmethod
+    def scan_data(data, *, cancelled, progress):
+        return GenericArtworkScanner(cancelled, progress).scan(data)
+
+    @staticmethod
+    def read_backup(path, *, cancelled, progress):
+        return GenericArtworkScanner(cancelled, progress).scan_file(path)
 
 
 class HPLogoPreview(_LogoPreview):

@@ -6846,14 +6846,17 @@ class BiosServiceTool(QMainWindow):
             return None
         document = tab.hex_model.document
         detected = getattr(document, 'detected_brand', None)
-        if not document.size or detected not in self._logo_buttons:
+        if not document.size or detected is None:
             return None
-        return document if brand is None or detected == brand else None
+        gallery = detected if detected in self._logo_buttons else 'Generic'
+        return document if brand is None or gallery == brand else None
 
     @Slot()
     def _sync_logo_buttons(self):
         document = self._logo_document()
         active = document.detected_brand if document is not None else None
+        if document is not None and active not in self._logo_buttons:
+            active = 'Generic'
         for brand, button in self._logo_buttons.items():
             button.setEnabled(active == brand)
             button.setVisible(active == brand)
@@ -6923,7 +6926,7 @@ class BiosServiceTool(QMainWindow):
             from firmware_logo_core import MAX_INPUT
             from hp_logo_preview import (
                 AcerLogoPreview, ASUSLogoPreview, DellLogoPreview, HPLogoPreview, LenovoLogoPreview,
-                SurfaceLogoPreview,
+                SurfaceLogoPreview, GenericLogoPreview,
             )
         except ImportError as exc:
             QMessageBox.warning(self, title, f'Logo scanner unavailable: {exc}')
@@ -6935,7 +6938,7 @@ class BiosServiceTool(QMainWindow):
         dialog_type = {
             'HP': HPLogoPreview, 'Lenovo': LenovoLogoPreview,
             'Dell': DellLogoPreview, 'ASUS': ASUSLogoPreview, 'Acer': AcerLogoPreview,
-            'Surface': SurfaceLogoPreview,
+            'Surface': SurfaceLogoPreview, 'Generic': GenericLogoPreview,
         }[brand]
         preview = dialog_type(self, data=bytes(document.data))
         try:
@@ -7059,6 +7062,7 @@ class BiosServiceTool(QMainWindow):
         self.btn_dell_boot_logo = QPushButton("DELL BOOT LOGO")
         self.btn_asus_boot_logo = QPushButton("ASUS BOOT LOGO")
         self.btn_acer_boot_logo = QPushButton("ACER BOOT LOGO")
+        self.btn_generic_boot_logo = QPushButton('BOOT LOGO')
         self._logo_buttons = {
             'HP': self.btn_hp_boot_logo,
             'Lenovo': self.btn_lenovo_boot_logo,
@@ -7066,6 +7070,7 @@ class BiosServiceTool(QMainWindow):
             'ASUS': self.btn_asus_boot_logo,
             'Acer': self.btn_acer_boot_logo,
             'Surface': self.btn_surface_boot_logo,
+            'Generic': self.btn_generic_boot_logo,
         }
         logo_style = cyber_btn_style + """
             QPushButton#HpBootLogo:enabled:!hover, QPushButton#LenovoBootLogo:enabled:!hover,
@@ -7090,6 +7095,7 @@ class BiosServiceTool(QMainWindow):
         self.btn_asus_boot_logo.clicked.connect(self.open_asus_logo_preview)
         self.btn_acer_boot_logo.clicked.connect(self.open_acer_logo_preview)
         self.btn_surface_boot_logo.clicked.connect(self.open_surface_logo_preview)
+        self.btn_generic_boot_logo.clicked.connect(lambda: self._open_logo_preview('Generic'))
         self.btn_surface_info.setStyleSheet(logo_style)
 
         self.btn_password_remove = QPushButton("PASSWORD REMOVE")

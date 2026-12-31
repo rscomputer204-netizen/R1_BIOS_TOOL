@@ -583,8 +583,26 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         self._timer.timeout.connect(self._poll)
         self.finished.connect(self._finished)
         self._idle()
-        if self.auto_btn.isEnabled():
-            self._start_load(preload=True)
+        self.saved_btn.setVisible(self._saved_choice() is not None)
+        # Do not focus a download action when the menu opens this dialog.
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _saved_choice(self):
+        from hp_bios_cache import saved_selection
+        if self._library_current() and self.library.identity is not None:
+            try:
+                return saved_selection(self.library.identity, brand=self.brand)
+            except (ValueError, OSError):
+                return None
+
+    def _use_saved_choice(self):
+        selection = self._saved_choice()
+        if selection is None:
+            self.saved_btn.hide()
+            self._message('Saved version unavailable. Choose a file or a library version.', '#ffad91')
+            return
+        self._start_load(selection=selection)
 
     def _arrange_sources(self):
         from PySide6.QtWidgets import QBoxLayout, QTabWidget
@@ -630,6 +648,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         if busy:
             self._auto_was_enabled = self.auto_btn.isEnabled()
         self.auto_btn.setEnabled(not busy and self._auto_was_enabled and self._library_current())
+        self.saved_btn.setEnabled(not busy and self._library_current())
         self.drop_zone.setEnabled(not busy)
         self.file_lbl.setEnabled(not busy)
         self.setAcceptDrops(not busy)
@@ -643,14 +662,18 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             return
         # Pin the published selection, not the newest release or another cache entry.
         self.auto_btn.setEnabled(True)
+        self.saved_btn.show()
         self._start_load(selection=(board, package))
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
     def keyPressEvent(self, event):
-        # Return in a filter must not trigger the extractor's default button.
-        widget = self.focusWidget()
-        if (event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return) and widget is not None
-                and self.library.isAncestorOf(widget)):
-            if isinstance(widget, QPushButton):
+        # Opening with Return must not activate the first (or default) button.
+        if event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return):
+            widget = self.focusWidget()
+            if isinstance(widget, QPushButton) and widget.isEnabled() and not event.isAutoRepeat():
                 widget.click()
             event.accept()
             return
@@ -660,8 +683,9 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         self.drop_zone.setMinimumHeight(116)
         block = QVBoxLayout()
         block.setSpacing(7)
-        self.auto_btn = QPushButton('AUTO LOAD LATEST')
+        self.auto_btn = QPushButton('Load Latest')
         self.auto_btn.setAutoDefault(False)
+        self.auto_btn.setDefault(False)
         self.auto_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.auto_btn.setMinimumHeight(84)
         self.auto_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -686,6 +710,12 @@ class HpRgExtractorDialog(ExtractorDropDialog):
         ''')
         self.auto_btn.clicked.connect(self._toggle_auto)
         block.addWidget(self.auto_btn)
+        self.saved_btn = QPushButton('Use saved version')
+        self.saved_btn.setAutoDefault(False)
+        self.saved_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.saved_btn.setStyleSheet('QPushButton {color: #9be8ef; background: #182536; padding: 4px; border-radius: 4px;}')
+        self.saved_btn.clicked.connect(self._use_saved_choice)
+        block.addWidget(self.saved_btn)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
@@ -722,7 +752,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
     def _idle(self):
         available = self._library_current()
         self.auto_btn.setEnabled(available)
-        self.auto_btn.setText('AUTO LOAD LATEST')
+        self.auto_btn.setText('Load Latest')
         self.auto_btn.setIcon(self._download_icon)
         if available and self._identity_error:
             self._message(self._identity_error, '#ffad91')
@@ -730,7 +760,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             self._message(self._saved_summary, '#63e7bd')
         else:
             self._message(f'Downloads and verifies the latest official {self.brand} BIOS.' if available else
-                          'Auto Load requires valid DMI information for this backup.')
+                          'Load Latest requires valid DMI information for this backup.')
 
     def _current(self):
         win = self.parent()
@@ -744,7 +774,8 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             self.library.setEnabled(True)
             self._messages = None
             self.bar.hide()
-            self.auto_btn.setText('AUTO LOAD LATEST')
+            self.auto_btn.setText('Load Latest')
+            self.saved_btn.setEnabled(self._library_current())
             self.auto_btn.setIcon(self._download_icon)
             self.extract_btn.setEnabled(bool(self.selected_file))
             self._apply_extract_btn_style(bool(self.selected_file))
@@ -763,7 +794,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             return
         self._start_load()
 
-    def _start_load(self, *, preload=False, selection=None):
+    def _start_load(self, *, selection=None):
         if self._library_busy or self._stop is not None:
             return
         if self.auto_workspace and not self._current():
@@ -778,21 +809,17 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             identity = self.provider.from_dmi(source[1])
             if identity != self.library.identity:
                 raise ValueError('Target changed. Reopen the extractor.')
-            if preload:
-                from hp_bios_cache import saved_selection
-                saved = saved_selection(identity, brand=self.brand)
-                if saved is None:
-                    return
         except (ValueError, OSError) as error:
-            if not preload:
-                self._message(str(error), '#ffad91')
+            self._message(str(error), '#ffad91')
             return
         self.auto_source = source
         self.library.setEnabled(False)
         self._messages = SimpleQueue()
         self._stop = Event()
         self.auto_btn.setIcon(QIcon())
-        self.auto_btn.setText('STOP AUTO LOAD')
+        self.auto_btn.setEnabled(True)
+        self.auto_btn.setText('Stop loading')
+        self.saved_btn.setEnabled(False)
         self.extract_btn.setEnabled(False)
         self._apply_extract_btn_style(False)
         self._message(f'Checking your saved {self.brand} BIOS…' if saved else f'Checking the {self.brand} catalog…')
@@ -833,7 +860,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
                 workspace, path, package, board, from_cache = value
                 if not path.is_file():
                     workspace.cleanup()
-                    self._message('Package unavailable. Retry Auto Load.', '#ffad91')
+                    self._message('Package unavailable. Select the package again.', '#ffad91')
                     return
                 if self.auto_workspace:
                     self.auto_workspace.cleanup()
@@ -909,6 +936,7 @@ class HpRgExtractorDialog(ExtractorDropDialog):
             self.extract_btn.setEnabled(False)
             self.auto_btn.setEnabled(True)
             self.auto_btn.setText('STOP COPYING')
+            self.saved_btn.setEnabled(False)
             self.bar.setRange(0, 0)
             self.bar.show()
             self._timer.start()
