@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.122",
+    "version": "R1.1.0.123",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 Updated .gitignore.\n\u2022 fit_automator: Enforced strict 3-part (Major.Minor.Patch) version matching for FIT tools.\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 push_to_github: Added smart change detector and automated release description generator.\n\u2022 Updated smart_repair_engine.py (def select_clean_me()).\n\u2022 push_to_github: Added smart change detector and automated release description generator.",
-    "date": "2026-12-31 19:32:12"
+    "changelog": "\u00e2\u20ac\u00a2 Updated .gitignore.\n\u00e2\u20ac\u00a2 fit_automator: Enforced strict 3-part (Major.Minor.Patch) version matching for FIT tools.\n\u00e2\u20ac\u00a2 main: Updated main UI workflows, background timers, and terminal logging.\n\u00e2\u20ac\u00a2 push_to_github: Added smart change detector and automated release description generator.\n\u00e2\u20ac\u00a2 Updated smart_repair_engine.py (def select_clean_me()).\n\u00e2\u20ac\u00a2 push_to_github: Added smart change detector and automated release description generator. (vR1.1.0.122)",
+    "date": "2026-12-31 19:33:11"
 }
