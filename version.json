@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.125",
+    "version": "R1.1.0.126",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 main: Updated main UI workflows, background timers, and terminal logging.",
-    "date": "2026-12-31 20:49:27"
+    "changelog": "\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated repair_learning.py (def previous_rejection()).\n\u2022 Updated repair_learning_test.py (def LearningTests()).",
+    "date": "2026-12-31 21:03:19"
 }

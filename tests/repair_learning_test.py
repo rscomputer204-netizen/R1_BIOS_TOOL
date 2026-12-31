@@ -322,7 +322,7 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(self.query('SELECT COUNT(*) FROM attempts'), [(14,)])
         plan = learning.previous_rejection(profile, sample, digest)
         self.assertTrue(plan)
-        self.assertFalse(plan['legacy'])
+        self.assertTrue(plan['stamp'])
         self.assertIsNone(learning.previous_rejection(profile, sample, '0' * 64))
         self.assertIsNone(learning.previous_rejection(dict(profile, brand='DELL'), sample, digest))
         simulate(self.source, self.meta, repeated=True, learning_repeat=plan, **options)
@@ -332,6 +332,15 @@ class LearningTests(unittest.TestCase):
         Path(tool_files[2][1]).write_bytes(b'updated tool')
         simulate(self.source, self.meta, learning_repeat=plan, **options)
         self.assertEqual(self.query('SELECT COUNT(*) FROM attempts'), [(28,)])
+
+        # Older databases contain the sample and failed attempts, but no full hash.
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute('DELETE FROM local_fit_identity')
+            db.commit()
+        self.assertIsNone(learning.previous_rejection(profile, sample, digest))
+        simulate(self.source, self.meta, **options)
+        self.assertTrue(self.writer.flush(3))
+        self.assertTrue(learning.previous_rejection(profile, sample, digest))
 
     def test_legacy_and_preview_type_match(self):
         profile, candidates, package = self.train()

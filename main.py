@@ -8491,21 +8491,6 @@ class BiosServiceTool(QMainWindow):
                 and snapshot[0] == self._bios_file_stamp(self.current_bios_file)
                 and not getattr(self, 'external_fit_tool_path', None)):
             repeat_plan = learning.previous_rejection(*snapshot[1:])
-            if repeat_plan and repeat_plan['legacy']:
-                answer = QMessageBox.question(
-                    self, 'Smart Repair | Previous FIT failures',
-                    'All FIT tools rejected a matching BIOS sample. The previous result was a runtime reset, '
-                    'not a verified FIT rebuild. The old record has no full file hash.\n\n'
-                    'Skip those failed attempts and allow the existing fallback for this file?\n'
-                    'Choose No to retry FIT normally.',
-                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.No
-                )
-                if answer == QMessageBox.Cancel:
-                    return
-                if answer == QMessageBox.Yes:
-                    repeat_plan['approved'] = True
-                else:
-                    repeat_plan = None
         prefix = "MANUAL" if manual_components else "AUTO"
         self.log_to_terminal(f"[ACTION] Starting SMART ME FIX ({prefix}-FIT Pipeline)...")
         self.is_task_running = True

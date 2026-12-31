@@ -569,10 +569,12 @@ def previous_rejection(profile, sample, digest):
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='local_fit_identity'").fetchone():
             saved = db.execute('SELECT digest,tool_stamp FROM local_fit_identity WHERE session_id=?',
                                (row[0],)).fetchone()
-        if saved and saved[0] != digest:
+        # Sample-only records cannot authorize skipping FIT. Run the usual checks
+        # so this repair can record a full digest and the current tool set.
+        if not saved or saved[0] != digest or not saved[1]:
             return None
         return dict(tools=tools['decompose'], package=json.loads(row[2])['ME']['id'],
-                    stamp=saved[1] if saved else None, legacy=not saved, started=row[1],
+                    stamp=saved[1],
                     sample=sample, digest=digest, keys=keys)
 
 
@@ -585,12 +587,10 @@ def reuse_failed_set(candidates, stage, meta):
         return False
     state = []
     ids = set()
-    latest = 0
     for _, path in candidates:
         info = Path(path).stat()
         identity = _tool(path)['id']
         ids.add(identity)
-        latest = max(latest, info.st_mtime_ns // 1_000_000)
         state.append((identity, info.st_size, info.st_mtime_ns))
     stamp = _key(_encode(sorted(state)))
     session.setdefault('tool_stamps', {})[stage] = stamp
@@ -601,10 +601,7 @@ def reuse_failed_set(candidates, stage, meta):
             or _key(_encode(session['profile'])) not in plan['keys']
             or session['components'].get('ME', {}).get('id') != plan['package']):
         return False
-    if plan['legacy']:
-        if not plan.get('approved') or latest > plan['started']:
-            return False
-    elif stamp != plan['stamp']:
+    if stamp != plan['stamp']:
         return False
     if stage == 'decompose' and not session.get('native_skipped'):
         return False
