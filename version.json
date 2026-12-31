@@ -1,6 +1,6 @@
 {
-    "version": "R1.1.0.121",
+    "version": "R1.1.0.122",
     "url": "https://raw.githubusercontent.com/rscomputer204-netizen/R1_BIOS_TOOL/main/update.zip",
-    "changelog": "\u2022 extractor_dialog.py: Enhanced firmware extraction routines for OEM update packages.\n\u2022 Updated firmware_logo_core.py (def ScanResult()).\n\u2022 Updated hp_logo_preview.py (def _LogoPreview()).\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 Updated hp_bios_cache_test.py (def LibraryChecks()).\n\u2022 Updated hp_logo_scanner_test.py (def LogoScannerTests()).",
-    "date": "2026-12-31 11:19:35"
+    "changelog": "\u2022 Updated .gitignore.\n\u2022 fit_automator: Enforced strict 3-part (Major.Minor.Patch) version matching for FIT tools.\n\u2022 main: Updated main UI workflows, background timers, and terminal logging.\n\u2022 push_to_github: Added smart change detector and automated release description generator.\n\u2022 Updated smart_repair_engine.py (def select_clean_me()).\n\u2022 push_to_github: Added smart change detector and automated release description generator.",
+    "date": "2026-12-31 19:32:12"
 }

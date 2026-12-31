@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 import re
 import json
+import repair_learning as learning
 from mea_parser import parse_mea_output
 from path_utils import get_app_root
 
@@ -537,6 +538,7 @@ def sync_fit_logs_to_terminal(proc_res, terminal_callback, fit_dir=None, workspa
 
         line_lower = line.lower()
         if any(err_word in line_lower for err_word in ["error", "failed", "exception", "overflow", "fatal"]):
+            learning.codes(line)
             print_terminal_log(terminal_callback, f"[FIT ERROR] {line}", "ERROR")
         elif "warning" in line_lower or "warn" in line_lower:
             print_terminal_log(terminal_callback, f"[FIT WARNING] {line}", "WARNING")
@@ -564,12 +566,14 @@ def execute_fit_decompile(bios_path, version_string, workspace_dir, terminal_cal
             target_ver = fitc_ver
             print_terminal_log(terminal_callback, f"[INFO] Matching FIT Tool by FITC Version: {target_ver}")
         candidates = find_fit_candidates(target_ver, external_dir, chipset_hint)
+        candidates = learning.rank_fit(candidates, 'extract', mea_data)
         if not candidates:
             print_terminal_log(terminal_callback, f"[ERROR] No Intel FIT found for version {target_ver}.", "ERROR")
             return None
 
     # Step 3: Retry Loop
     for attempt, (score, fit_exe) in enumerate(candidates, 1):
+        learning.begin('decompose', fit_exe, attempt, score, score == 9999999 and custom_fit_exe, mea_data)
         tool_folder_name = Path(fit_exe).parent.name
         print_terminal_log(terminal_callback, f"[INFO] Attempt {attempt} of {len(candidates)}: Trying {tool_folder_name} (Score: {score})...")
         
@@ -589,6 +593,7 @@ def execute_fit_decompile(bios_path, version_string, workspace_dir, terminal_cal
         try:
             shutil.copy2(os.path.abspath(bios_path), os.path.abspath(temp_bios))
         except Exception as e:
+            learning.exception(e)
             print_terminal_log(terminal_callback, f"[ERROR] Copy failed: {str(e)}", "ERROR")
             continue
 
@@ -610,6 +615,7 @@ def execute_fit_decompile(bios_path, version_string, workspace_dir, terminal_cal
 
         try:
             sub_res = subprocess.run(cmd, cwd=fit_dir, capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
+            learning.process(sub_res)
             
             # Fallback search for XML
             if not xml_path.exists():
@@ -660,6 +666,7 @@ def execute_fit_decompile(bios_path, version_string, workspace_dir, terminal_cal
                 
                 # Deep Validation
                 if validate_decompiled_structure(decomp_target, terminal_callback):
+                    learning.end('layout_validated')
                     print_terminal_log(terminal_callback, f"[SUCCESS] [OK] FIT Decompile Complete via {tool_folder_name}")
                     print_terminal_log(terminal_callback, f"[INFO] Decompiled Files Location: {os.path.abspath(decomp_target)}")
                     print_terminal_log(terminal_callback, f"[INFO] Decompiled layout verified: config.xml and partition binaries ready.")
@@ -673,11 +680,14 @@ def execute_fit_decompile(bios_path, version_string, workspace_dir, terminal_cal
                         
                     return str(decomp_target)
                 else:
+                    learning.end('invalid_layout')
                     print_terminal_log(terminal_callback, f"[WARNING] Attempt {attempt} validation failed with {tool_folder_name}. Trying next tool in queue...", "WARNING")
             else:
+                learning.end('missing_config')
                 print_terminal_log(terminal_callback, f"[WARNING] Attempt {attempt} failed to generate config with {tool_folder_name}. Trying next tool in queue...", "WARNING")
             
         except Exception as e:
+            learning.exception(e)
             print_terminal_log(terminal_callback, f"[ERROR] Execution failed for {tool_folder_name}: {str(e)}", "ERROR")
             continue
 
@@ -701,11 +711,13 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
             target_ver = fitc_ver
             print_terminal_log(terminal_callback, f"[INFO] Matching FIT Rebuild Tool by FITC Version: {target_ver}")
         candidates = find_fit_candidates(target_ver, external_dir, chipset_hint)
+        candidates = learning.rank_fit(candidates, 'native', mea_data)
         if not candidates:
             print_terminal_log(terminal_callback, f"[ERROR] No Intel FIT found for version {target_ver}.", "ERROR")
             return False
 
     for attempt, (score, fit_exe) in enumerate(candidates, 1):
+        learning.begin('native_decompose', fit_exe, attempt, score, score == 9999999 and custom_fit_exe, mea_data)
         tool_name = Path(fit_exe).parent.name
         print_terminal_log(terminal_callback, f"[INFO] Rebuild Attempt {attempt} of {len(candidates)}: Trying {tool_name} (Score: {score})...")
         
@@ -746,6 +758,7 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
             except: pass
 
         sub_res = subprocess.run(cmd, cwd=str(fit_workspace), capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
+        learning.process(sub_res)
         sync_fit_logs_to_terminal(sub_res, terminal_callback, fit_dir=fit_dir, workspace=fit_workspace, start_log_pos=log_pos)
         
         if not xml_path.exists():
@@ -769,7 +782,7 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
         if not decomp_target.exists():
             if is_mfit_tool:
                 subprocess.run([fit_exe_safe, "--decompose", temp_corrupt.name], cwd=str(fit_workspace), capture_output=True, creationflags=0x08000000)
-            elif not is_legacy_fitc and xml_path.exists():
+            elif not slash_flavor and xml_path.exists():
                 subprocess.run([fit_exe_safe, "-f", xml_path.name, "-b", "-o", "dummy_out.bin"],
                                cwd=str(fit_workspace), capture_output=True, creationflags=0x08000000)
         
@@ -820,8 +833,11 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
             print_terminal_log(terminal_callback, f"[WARNING] Attempt {attempt}: FIT Decompile failed to produce config or partitions with {tool_name}. Trying next tool in queue...", "WARNING")
 
         if not decompile_ok:
+            learning.end('decompose_failed')
             continue  # STRICT GATE: NO CLEANING OR COMPILING PERMITTED WITHOUT SUCCESSFUL DECOMPILE!
 
+        learning.end('layout_validated')
+        learning.begin('native_build', fit_exe, attempt, score, score == 9999999 and custom_fit_exe)
         # ── 3. REPLACE / CLEAN ME REGION IN DECOMPILED WORKSPACE ─────────────
         clean_me_file = clean_paths_dict.get("ME")
         if clean_me_file and os.path.exists(clean_me_file):
@@ -839,9 +855,11 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
             if replaced:
                 print_terminal_log(terminal_callback, f"[SUCCESS] [OK] ME Region Replacement Complete ({Path(clean_me_file).name})")
             else:
+                learning.end('replacement_failed')
                 print_terminal_log(terminal_callback, f"[WARNING] Attempt {attempt}: No ME partition file found in {decomp_target.name}. Trying next tool...", "WARNING")
                 continue
         else:
+            learning.end('component_missing')
             print_terminal_log(terminal_callback, f"[WARNING] Attempt {attempt}: Clean ME binary not provided or missing. Trying next tool...", "WARNING")
             continue
 
@@ -863,6 +881,9 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
         else:
             cmd = [fit_exe_safe, "-f", xml_path.name, "-b", "-o", final_out.name, "-i", "disable"]
 
+        # Only fresh output from this build can earn learning credit.
+        for previous in (final_out, fit_workspace / 'image.bin'):
+            previous.unlink(missing_ok=True)
         # Measure log pos before compile
         log_pos_build = 0
         fit_log_build = fit_workspace / "fit.log"
@@ -873,11 +894,12 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
             except Exception: pass
 
         res = subprocess.run(cmd, cwd=str(fit_workspace), capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
+        learning.process(res)
         sync_fit_logs_to_terminal(res, terminal_callback, fit_dir=fit_dir, workspace=fit_workspace, start_log_pos=log_pos_build)
 
         # Check alternative output filenames that FIT might generate
         if not final_out.exists() or final_out.stat().st_size == 0:
-            for alt_out in [fit_workspace / "image.bin", fit_workspace / "dummy_out.bin", Path(fit_dir) / "outimage.bin"]:
+            for alt_out in [fit_workspace / "image.bin"]:
                 if alt_out.exists() and alt_out.stat().st_size > 0:
                     shutil.copy2(alt_out, final_out)
                     break
@@ -903,13 +925,15 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
                 except Exception:
                     pass
             for el in fit_err_lines[:5]:
+                learning.codes(el)
                 print_terminal_log(terminal_callback, f"[FIT ERROR] {el}", "ERROR")
 
-        if final_out.exists() and final_out.stat().st_size > 0:
+        if res.returncode == 0 and final_out.exists() and final_out.stat().st_size > 0:
             # Final Integrity Check
             if verify_image_integrity(final_out, terminal_callback):
                 print_terminal_log(terminal_callback, f"[SUCCESS] [OK] FIT Compile / Rebuild Complete via {tool_name}")
                 shutil.copy2(final_out, output_path)
+                learning.end('integrity_passed')
                 print_terminal_log(terminal_callback, "[SUCCESS] Full CSME Rebuild Completed!")
                 try:
                     import clean_fit_tools
@@ -918,8 +942,10 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
                     pass
                 return True
             else:
+                learning.end('integrity_failed')
                 print_terminal_log(terminal_callback, f"[WARNING] Attempt {attempt}: Integrity check failed for build via {tool_name}. Trying next tool...", "WARNING")
         else:
+            learning.end('build_failed')
             print_terminal_log(terminal_callback, f"[WARNING] Attempt {attempt}: Compile failed to produce binary with {tool_name}. Trying next tool...", "WARNING")
 
     print_terminal_log(terminal_callback, "[ERROR] All build attempts failed.", "ERROR")
@@ -1018,13 +1044,17 @@ def build_configured_me_standalone(repair_set, version_string, workspace_dir, lo
     # 4. Build
     print_terminal_log(log_cb, f"[INFO] Building Standalone Configured Image for {version_string}...")
     cmd = [fit_exe, "-f", str(xml_path), "-b", "-i", "disable", "-d", str(workspace)]
+    learning.begin('standalone_build', fit_exe, manual=bool(custom_fit_exe and fit_exe == custom_fit_exe))
     res = subprocess.run(cmd, cwd=str(workspace), capture_output=True, text=True, encoding='utf-8', errors='replace')
+    learning.process(res)
     
     out_file = workspace / "outimage.bin"
     if out_file.exists():
+        learning.end('output_found')
         print_terminal_log(log_cb, "[SUCCESS] Standalone Configured Build complete.")
         return str(out_file)
     
+    learning.end('build_failed')
     # Debug: log full FIT output if failed
     with open(workspace / "fit_build_error.log", "w") as f:
         f.write(res.stdout + "\n" + res.stderr)

@@ -24,7 +24,8 @@ import subprocess
 import urllib.request
 import urllib.error
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
+import push_to_github_knowledge as knowledge
 
 from push_to_github_pillow import stage_pillow, verify_update
 
@@ -490,7 +491,7 @@ def package_update(target_ver, destination, log=print):
                     shutil.rmtree(dest_dir, ignore_errors=True)
                 shutil.copytree(src_dir, dest_dir, ignore=shutil.ignore_patterns(
                     "__pycache__", "*.pyc", "*.tmp", "*_extracted*", "*.bin", "*.BIN",
-                    "github_token.json", "key_generator_config.json"
+                    "github_token.json", "key_generator_config.json", "*.r1repair", "learning.sqlite3*"
                 ))
 
                 # Also mirror core engine into _internal for frozen PyInstaller onedir compatibility
@@ -500,7 +501,7 @@ def package_update(target_ver, destination, log=print):
                         shutil.rmtree(dest_internal, ignore_errors=True)
                     shutil.copytree(src_dir, dest_internal, ignore=shutil.ignore_patterns(
                         "__pycache__", "*.pyc", "*.tmp", "*_extracted*", "*.bin", "*.BIN",
-                        "github_token.json", "key_generator_config.json"
+                        "github_token.json", "key_generator_config.json", "*.r1repair", "learning.sqlite3*"
                     ))
 
         # Security: Ensure no sensitive tokens/secrets ever leak into the update payload
@@ -520,6 +521,8 @@ def package_update(target_ver, destination, log=print):
                 shutil.copy2(src_f, os.path.join(payload_content, f))
                 shutil.copy2(src_f, os.path.join(payload_internal, f))
 
+        knowledge_info = knowledge.stage_knowledge(BASE_DIR, payload_content)
+        log(f"Smart Repair: {knowledge_info['votes']:,} approved observations included.")
         for folder in (payload_dir, payload_content):
             (folder / "version.txt").write_text(target_ver, encoding="utf-8")
         manifest_files = sorted(
@@ -531,10 +534,12 @@ def package_update(target_ver, destination, log=print):
             "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "files": manifest_files,
             "pillow": pillow,
+            "smart_repair": knowledge_info,
         }
         (payload_dir / "manifest.json").write_text(json.dumps(manifest, indent=4), encoding="utf-8")
         candidate = shutil.make_archive(str(Path(temp) / "update"), "zip", payload_dir)
         log("Checking ZIP integrity, Pillow codecs and Boot Logo in a clean copy of the frozen client...")
+        knowledge.check_bundle(candidate, knowledge_info)
         report = verify_update(candidate, dist_source, pillow)
         os.replace(candidate, destination)
     log(f"Boot Logo OK: {', '.join(report['galleries'])}. Formats: {', '.join(report['formats'])}.")
@@ -692,6 +697,13 @@ class GitPushGUI:
             state=tk.DISABLED, command=self.on_push_click
         )
         self.btn_push.pack(side=tk.LEFT)
+        self.btn_knowledge = tk.Button(
+            btn_banner, text="Import Smart Repair Knowledge", command=self.import_knowledge,
+            font=("Segoe UI", 9, "bold"), relief="flat", cursor="hand2",
+            padx=10, pady=9, bg="#143448", fg=self.clr_cyan_bright,
+            activebackground="#23526b", activeforeground="#ffffff"
+        )
+        self.btn_knowledge.pack(side=tk.LEFT, padx=(12, 0))
 
         # Status Summary Label
         self.lbl_status_badge = tk.Label(btn_banner, text="Click 'DETECT CHANGES' to start", fg=self.clr_dim, bg=self.clr_card, font=("Segoe UI", 9, "bold"))
@@ -793,6 +805,65 @@ class GitPushGUI:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         self.txt_console.insert(tk.END, f"[{ts}] {msg}\n", tag)
         self.txt_console.see(tk.END)
+
+    def import_knowledge(self):
+        if self.is_busy or str(self.btn_detect['state']) == tk.DISABLED:
+            return
+        source = filedialog.askopenfilename(
+            parent=self.root, title="Import Smart Repair Knowledge",
+            filetypes=[("Smart Repair Data", "*.r1repair")]
+        )
+        if not source:
+            return
+        self.is_busy = True
+        self.btn_knowledge.config(state=tk.DISABLED, text="Checking knowledge...")
+        self.btn_detect.config(state=tk.DISABLED)
+        prior_state = self.btn_push['state']
+        self.btn_push.config(state=tk.DISABLED)
+
+        def finish(changed=False):
+            self.is_busy = False
+            self.btn_detect.config(state=tk.NORMAL)
+            self.btn_push.config(state=prior_state)
+            self.btn_knowledge.config(state=tk.NORMAL, text="Import Smart Repair Knowledge")
+            if changed:
+                self.on_detect_click()
+
+        def complete(result, approved, error):
+            if error:
+                finish()
+                messagebox.showerror("Smart Repair Knowledge", error, parent=self.root)
+                return
+            summary = (f"Repairs checked: {result['sessions']:,}\n"
+                       f"New observations: {result['new']:,}\n"
+                       f"Duplicates skipped: {result['skipped']:,}\n"
+                       f"Repairs without eligible evidence: {result['ineligible']:,}")
+            if not result['new']:
+                finish()
+                messagebox.showinfo("No new knowledge", summary, parent=self.root)
+            elif approved:
+                self.log(f"Smart Repair: added {result['new']:,} new observations. "
+                         f"Total: {result['total']:,}. Ready for the next release.", "ok")
+                finish(True)
+            elif messagebox.askyesno(
+                "Import Smart Repair Knowledge", summary +
+                "\n\nOnly accept trusted client reports. Add these observations to the next update?"
+                "\nUse PUSH TO GITHUB to publish after review.", parent=self.root, default="no"
+            ):
+                start(result['digest'])
+            else:
+                finish()
+
+        def start(approval=None):
+            def worker():
+                try:
+                    result = knowledge.import_knowledge(source, BASE_DIR, approval)
+                    self.root.after(0, complete, result, bool(approval), None)
+                except Exception as exc:
+                    self.root.after(0, complete, None, False, str(exc) or 'Import failed')
+            threading.Thread(target=worker, daemon=True).start()
+
+        start()
 
     def open_settings(self):
         SettingsDialog(self.root, self.cfg, self.on_settings_saved)
@@ -1079,6 +1150,11 @@ class GitPushGUI:
                 # 4. Git Add & Commit
                 self.log("Staging git modifications...", "info")
                 run_cmd("git add .")
+                staged_names = run_cmd("git diff --cached --name-only --diff-filter=ACMR").splitlines()
+                for name in staged_names:
+                    base_name = Path(name).name.lower()
+                    if base_name.endswith('.r1repair') or base_name.startswith('learning.sqlite3'):
+                        raise RuntimeError("Private repair data staged. Unstage it before publishing.")
                 staged = run_cmd("git diff --cached --name-only", check=False)
                 if staged:
                     self.log("Committing changes...", "info")

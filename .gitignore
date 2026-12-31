@@ -151,3 +151,8 @@ scripts/list_extracted_official.py
 scripts/parse_winraid_repo.py
 scripts/setup_sub_firmwares.py
 
+# Repair exports and per-device databases are never release inputs.
+*.r1repair
+learning.sqlite3*
+.r1-knowledge-*.tmp
+!/smart_repair_knowledge.json

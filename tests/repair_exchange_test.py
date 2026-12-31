@@ -1,0 +1,168 @@
+"""Disposable client/main database integration checks for Smart Repair Engine."""
+from contextlib import closing
+import gzip
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+import repair_learning as learning
+import repair_exchange as exchange
+import push_to_github_knowledge as admin
+import zipfile
+
+
+class ExchangeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path.cwd())))
+        self.client = self.temp / 'client.sqlite3'
+        self.target = self.temp / 'main.sqlite3'
+        self.package = self.temp / 'client.r1repair'
+        self.path = self.client
+        self.enterContext(patch.object(learning, 'database_path', side_effect=lambda: self.path))
+        self.writer = learning.Recorder()
+        self.enterContext(patch.object(learning, '_recorder', self.writer))
+        self.addCleanup(self.writer.flush, 3)
+        self.profile = learning.fingerprint(
+            'HP', 8192, {'bios': dict(index=1, offset=4096, size=4096)},
+            {'sku': 'Corporate LP', 'version': '15.0.23.1706', 'chipset': 'TGP-LP', 'serial': 'SECRET_SERIAL'})
+        self.tools = [(400, '105. FIT v15.0.35.1951/fit.exe'), (300, '104. FIT v15.0.30.1716/fit.exe')]
+
+    def record(self):
+        @learning.observe_repair
+        def run(path, meta):
+            learning.method('native_fit')
+            learning.components({'ME': '15.0.55.2751_PRIVATE_FILE.bin'})
+            learning.begin('native_decompose', self.tools[0][1])
+            learning.codes('Error 237: SECRET_MESSAGE')
+            learning.end('decompose_failed')
+            for stage, result in [('native_decompose', 'layout_validated'), ('native_build', 'integrity_passed')]:
+                learning.begin(stage, self.tools[1][1], 2, 300)
+                learning.process(type('Result', (), dict(returncode=0, stdout='', stderr=''))())
+                learning.end(result)
+            learning.verification(dict(fs_state='Configured', version='15.0.55.2751',
+                                       is_valid_me=True, sku='Corporate LP'))
+            return {'success': True}
+        run('PRIVATE_PATH', {}, learning_profile=self.profile, learning_source='a' * 32)
+        self.assertTrue(self.writer.flush(3))
+
+    def export(self):
+        self.record()
+        exchange.export_data(self.package)
+        self.path = self.target
+        self.writer.recent.clear()
+
+    def test_roundtrip_apply_and_duplicate(self):
+        self.export()
+        payload = gzip.decompress(self.package.read_bytes())
+        for token in (b'SECRET_SERIAL', b'PRIVATE_FILE', b'PRIVATE_PATH', b'SECRET_MESSAGE'):
+            self.assertNotIn(token, payload)
+        preview = admin.import_knowledge(self.package, self.temp)
+        self.assertEqual(preview['new'], 2)
+        self.assertFalse((self.temp / learning.SHARED_NAME).exists())
+        admin.import_knowledge(self.package, self.temp, preview['digest'])
+        repeated = admin.import_knowledge(self.package, self.temp)
+        self.assertEqual((repeated['new'], repeated['skipped']), (0, 2))
+        release = (self.temp / learning.SHARED_NAME).read_bytes()
+        self.assertNotIn(b'CORPORATE', release)
+        self.assertNotIn(b'105. FIT', release)
+        with patch.object(learning, 'get_app_root', return_value=str(self.temp)):
+            self.assertEqual(learning.rank_fit(self.tools, preview=self.profile), self.tools[::-1])
+            self.assertEqual(exchange.history()[0], 0)
+            self.path = self.client
+            self.assertEqual(max(v[0] for v in learning._history(self.profile).values()), 1)
+
+    def test_packaged_release_and_digest_guard(self):
+        self.export()
+        preview = admin.import_knowledge(self.package, self.temp)
+        admin.import_knowledge(self.package, self.temp, preview['digest'])
+        payload = self.temp / 'payload'
+        internal = payload / '_internal'
+        internal.mkdir(parents=True)
+        for folder in (payload, internal):
+            (folder / 'repair_learning.py').write_bytes(Path(learning.__file__).read_bytes())
+        staged = admin.stage_knowledge(self.temp, payload)
+        archive = self.temp / 'update.zip'
+        with zipfile.ZipFile(archive, 'w') as bundle:
+            for path in payload.rglob('*'):
+                if path.is_file():
+                    bundle.write(path, path.relative_to(self.temp))
+        admin.check_bundle(archive, staged)
+        with patch.object(learning, 'get_app_root', return_value=str(payload)), \
+                patch.object(learning, 'RELEASE_DIGEST', staged['sha256']):
+            self.assertEqual(learning.rank_fit(self.tools, preview=self.profile), self.tools[::-1])
+            (payload / learning.SHARED_NAME).write_bytes(b'bad')
+            self.assertEqual(learning.rank_fit(self.tools, preview=self.profile), self.tools)
+        with zipfile.ZipFile(archive, 'a') as bundle:
+            bundle.writestr('payload/client.r1repair', b'private')
+        with self.assertRaises(ValueError):
+            admin.check_bundle(archive, staged)
+
+    def test_rollback_if_changed_since_preview(self):
+        self.export()
+        preview = admin.import_knowledge(self.package, self.temp)
+        original = gzip.decompress(self.package.read_bytes())
+        changed = original.replace(b'CORPORATE LP', b'CONSUMER LP')
+        self.package.write_bytes(gzip.compress(changed))
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            admin.import_knowledge(self.package, self.temp, preview['digest'])
+        self.assertEqual(exchange.history()[0], 0)
+
+    def test_unknown_fields_rejected(self):
+        self.export()
+        record = json.loads(gzip.decompress(self.package.read_bytes())[len(exchange.HEADER):])
+        record['profile']['serial'] = 'not allowed'
+        self.package.write_bytes(gzip.compress(exchange.HEADER + json.dumps(record).encode()))
+        with self.assertRaises(ValueError):
+            admin.import_knowledge(self.package, self.temp)
+        self.assertEqual(exchange.history()[0], 0)
+
+    def test_failed_and_legacy_records_are_history_not_native_credit(self):
+        self.record()
+        with exchange.database() as db:
+            db.execute('DELETE FROM repair_details')
+        exchange.export_data(self.package)
+        self.path = self.target
+        preview = admin.import_knowledge(self.package, self.temp)
+        self.assertEqual(preview['new'], 0)
+        admin.import_knowledge(self.package, self.temp, preview['digest'])
+        self.assertFalse((self.temp / learning.SHARED_NAME).exists())
+
+    def test_no_empty_export(self):
+        learning.analysis('HP', 1234, {}, {})
+        with self.assertRaises(ValueError):
+            exchange.export_data(self.package)
+        self.assertFalse(self.package.exists())
+
+    def test_settings_and_history_panel(self):
+        from PySide6.QtWidgets import QApplication
+        from main import SettingsDialog
+        from smart_repair_dialog import SmartRepairDialog
+        app = QApplication.instance() or QApplication([])
+        self.record()
+        settings = SettingsDialog()
+        settings.show()
+        app.processEvents()
+        self.assertTrue(settings.btn_smart_repair.isVisible())
+        panel = SmartRepairDialog(settings)
+        panel.show()
+        end = time.monotonic() + 6
+        while panel.job and time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.005)
+        self.assertIsNone(panel.job)
+        self.assertTrue(panel.export_btn.isEnabled())
+        self.assertFalse(hasattr(panel, 'import_btn'))
+        self.assertFalse(hasattr(panel, 'choose_import'))
+        self.assertFalse(hasattr(exchange, 'read_data'))
+        self.assertEqual(panel.table.rowCount(), 1)
+        self.assertIn('237', panel.details.toPlainText())
+        self.assertIn('15.0.30.1716', panel.details.toPlainText())
+        panel.reject()
+        settings.reject()
+        settings.deleteLater()

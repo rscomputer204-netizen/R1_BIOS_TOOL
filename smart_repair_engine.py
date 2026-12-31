@@ -18,6 +18,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from datetime import datetime
+import repair_learning as learning
 from bios_parser import find_flash_descriptor, parse_spi_regions
 from path_utils import get_app_root
 
@@ -133,6 +134,14 @@ def select_clean_me(major: int, minor: int, sku: str, log_cb) -> str | None:
             
     if not candidates: return None
     candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    query = learning.package_query()
+    if query and len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
+        try:
+            from fit_automator import find_fit_candidates
+            tools = find_fit_candidates(query[0], chipset_hint=query[1])
+            candidates = learning.rank_packages(candidates, tools)
+        except Exception:
+            pass  # A registry lookup must never prevent default ME selection.
     log_cb(f"[INFO] Selected ME (via Metadata): {candidates[0][2].name}")
     return str(candidates[0][2])
 
@@ -306,11 +315,13 @@ def log_repair_event(status: str, meta: dict, repair_set: dict, error_msg: str =
 def run_full_fit_rebuild(bios_path, repair_set, me_version, output_path, log_cb, custom_fit_exe=None):
     try:
         from fit_automator import execute_fit_rebuild
+        learning.method('native_fit')
         success = execute_fit_rebuild(bios_path, repair_set, me_version, output_path, log_cb, custom_fit_exe=custom_fit_exe)
         return success
     except PipelineHaltError:
         raise
     except Exception as e: 
+        learning.exception(e)
         log_cb(f"[ERROR] {e}")
         return False
 
@@ -327,6 +338,7 @@ def find_me_offset_by_signature(bios_path, log_cb) -> int:
     return -1
 
 def run_surgical_modern_repair(bios_path, repair_set, version_string, output_path, log_cb, platform_hint=None, custom_fit_exe=None):
+    learning.method('surgical_modern')
     major = int(version_string.split(".")[0])
     platform = "Tiger Lake" if major == 15 else "Alder Lake"
     log_cb(f"[ACTION] Starting Surgical Modern ({platform}) Repair...")
@@ -453,11 +465,13 @@ def run_surgical_modern_repair(bios_path, repair_set, version_string, output_pat
             v_aux_dir = virtual_root / "Firmware_Repository" / "AUX_BIN"
             from fit_automator import find_fit_executable
             if custom_fit_exe and os.path.exists(custom_fit_exe):
+                source_tool = custom_fit_exe
                 v_fit_exe = v_work_dir / Path(custom_fit_exe).name
                 shutil.copy2(custom_fit_exe, v_fit_exe)
                 is_mfit = "mfit" in v_fit_exe.name.lower()
             else:
                 fit_exe = find_fit_executable(version_string, chipset_hint=platform_hint)
+                source_tool = fit_exe
                 v_fit_exe = v_work_dir / Path(fit_exe).name
                 shutil.copy2(fit_exe, v_fit_exe)
                 is_mfit = "mfit" in Path(fit_exe).name.lower()
@@ -789,11 +803,14 @@ def run_surgical_modern_repair(bios_path, repair_set, version_string, output_pat
             else:
                 cmd = [str(v_fit_exe), "-f", str(v_xml_path.absolute()), "-b", "-d", str(v_work_dir.absolute())]
                 
+            learning.begin('modern_build', source_tool, manual=source_tool == custom_fit_exe)
             with open(v_log, "w", encoding='utf-8', errors='replace') as f:
-                subprocess.run(cmd, cwd=str(v_work_dir), stdout=f, stderr=f, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
+                fit_run = subprocess.run(cmd, cwd=str(v_work_dir), stdout=f, stderr=f, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
+            learning.process(fit_run)
                 
             if v_output.exists():
                 shutil.copy2(v_output, output_path)
+                learning.end('output_found')
                 log_cb(f"[SUCCESS] Surgical Modern Rebuild complete.")
                 return True
             else:
@@ -814,15 +831,19 @@ def run_surgical_modern_repair(bios_path, repair_set, version_string, output_pat
                     "  • Corrupted XML configuration\n\n"
                     f"FIT Log Snippet:\n{err_log_content}"
                 )
+                learning.codes(err_log_content)
+                learning.end('build_failed')
                 raise PipelineHaltError(message=err_msg, error_code="FIT_BUILD_FAILED", step="FIT_BUILD")
                 
     except PipelineHaltError:
         raise  # Re-raise so it halts the entire pipeline
     except Exception as e: 
+        learning.exception(e)
         log_cb(f"[ERROR] Surgical Modern Repair failed: {e}")
     return False
 
 def run_surgical_configured_repair(bios_path, repair_set, version_string, output_path, log_cb, platform_hint=None, custom_fit_exe=None):
+    learning.method('surgical_configured')
     log_cb("[ACTION] Starting Surgical Configured Repair...")
     try:
         from fit_automator import build_configured_me_standalone, find_fit_executable
@@ -855,10 +876,12 @@ def run_surgical_configured_repair(bios_path, repair_set, version_string, output
     except PipelineHaltError:
         raise
     except Exception as e:
+        learning.exception(e)
         log_cb(f"[ERROR] Surgical Configured Repair exception: {e}")
         return False
 
 def manual_hex_repair(bios_path, repair_set, output_path, log_cb):
+    learning.method('manual_hex')
     log_cb("[ACTION] Starting Advanced Manual Hex Injection & Surgical Clean Fallback...")
     try:
         data = bytearray(Path(bios_path).read_bytes())
@@ -940,12 +963,14 @@ def manual_hex_repair(bios_path, repair_set, output_path, log_cb):
                         mfs_cleaned_count += 1
 
         if mfs_cleaned_count > 0 and has_oem_config:
+            learning.method('runtime_reset')
             log_cb("[SUCCESS] Preserved OEM Configuration (FITC / IVBP / OEMP) from original BIOS dump.")
             log_cb("[SUCCESS] Surgically wiped all dirty host runtime partitions (MFS, FLOG, EFS) to 0xFF.")
             log_cb("[SUCCESS] CSME File System State successfully transitioned to: [Configured] [OK]")
         else:
             # Fallback for images without intact FPT / OEM config (e.g. legacy ME 6-11 or completely corrupt ME)
             if repair_set.get("ME"):
+                learning.method('me_replacement')
                 log_cb("[ACTION] Performing direct ME Region binary replacement...")
                 if not inject_region("me_csme", repair_set.get("ME"), "ME"): return False
 
@@ -959,6 +984,7 @@ def manual_hex_repair(bios_path, repair_set, output_path, log_cb):
 # ──────────────────────────────────────────────────────────────────────────────
 # ENTRY POINT
 # ──────────────────────────────────────────────────────────────────────────────
+@learning.observe_repair
 def run_smart_repair(bios_path, mea_meta, log_cb, progress_cb=None, deliver_to_final=True, error_manager=None, manual_components=None):
     max_retries = 3
     retries = 0
@@ -966,6 +992,7 @@ def run_smart_repair(bios_path, mea_meta, log_cb, progress_cb=None, deliver_to_f
         try:
             return _run_smart_repair_internal(bios_path, mea_meta, log_cb, progress_cb, deliver_to_final, error_manager, manual_components)
         except PipelineHaltError as halt:
+            learning.exception(halt)
             log_cb(f"[ERROR] [HALT] PIPELINE HALTED at step [{halt.step}]: {halt.message.splitlines()[0]}")
             
             choice = "abort"
@@ -993,6 +1020,7 @@ def run_smart_repair(bios_path, mea_meta, log_cb, progress_cb=None, deliver_to_f
             elif choice == "direct_injection":
                 log_cb("[ACTION] Performing Direct Hex Injection (Cut & Paste System)...")
                 repair_set = build_repair_set(mea_meta, log_cb)
+                learning.components(repair_set)
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 out_name = f"CLEAN_{timestamp}_{Path(bios_path).name}"
                 out_path = str(get_paths()["repaired_dir"] / out_name)
@@ -1010,6 +1038,7 @@ def run_smart_repair(bios_path, mea_meta, log_cb, progress_cb=None, deliver_to_f
                         log_cb("[ACTION] Running Final Verification...")
                         from fit_automator import run_me_analyzer_internal
                         final_meta = run_me_analyzer_internal(final_path, log_cb) or {}
+                        learning.verification(final_meta)
                         fs_state = final_meta.get("fs_state", "")
                         log_cb(f"[VERIFY] File System State: {fs_state} | Type: {final_meta.get('type', 'N/A')}")
                         if fs_state == "Configured":
@@ -1054,6 +1083,7 @@ def _run_smart_repair_internal(bios_path, mea_meta, log_cb, progress_cb=None, de
                 repair_set[comp_name] = comp_path
                 log_cb(f"[INFO] Using manual {comp_name} file: {Path(comp_path).name}")
         
+    learning.components(repair_set)
     if not repair_set or not repair_set.get("ME"): return result
     result["repair_set"] = repair_set
     
@@ -1127,6 +1157,7 @@ def _run_smart_repair_internal(bios_path, mea_meta, log_cb, progress_cb=None, de
             log_cb("[ACTION] Running Final Verification...")
             from fit_automator import run_me_analyzer_internal
             final_meta = run_me_analyzer_internal(final_path, log_cb) or {}
+            learning.verification(final_meta)
             fs_state = final_meta.get("fs_state", "")
             log_cb(f"[INFO] Final Analysis - File System State: {fs_state or 'N/A'} | Type: {final_meta.get('type', 'N/A')}")
             if fs_state == "Configured":

@@ -71,6 +71,7 @@ from datetime import datetime
 from mea_parser import parse_mea_output
 from firmware_matcher import FirmwareMatcher
 import fit_automator
+import repair_learning as learning
 import smart_repair_engine
 from error_manager import ErrorManager
 from dmi_migrator import DMIMigrator
@@ -729,7 +730,7 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings - Engine & Display")
-        self.setFixedSize(460, 440)
+        self.setMinimumSize(460, 488)
         self.setStyleSheet("""
             QDialog {
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1a222d, stop:1 #111720);
@@ -850,6 +851,11 @@ class SettingsDialog(QDialog):
         """)
         self.btn_report_settings.clicked.connect(self.open_report_settings)
         layout.addWidget(self.btn_report_settings)
+        self.btn_smart_repair = QPushButton("Smart Repair Engine")
+        self.btn_smart_repair.setStyleSheet(self.btn_report_settings.styleSheet())
+        self.btn_smart_repair.setAutoDefault(False)
+        self.btn_smart_repair.clicked.connect(self.open_smart_repair)
+        layout.addWidget(self.btn_smart_repair)
         
         layout.addStretch()
         
@@ -884,6 +890,12 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Settings", "Could not save settings for this Windows user.")
             return
         super().accept()
+
+    def open_smart_repair(self):
+        from smart_repair_dialog import SmartRepairDialog
+        dialog = SmartRepairDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def open_report_settings(self):
         from report_settings_ui import ReportSettingsDialog
@@ -8224,9 +8236,16 @@ class BiosServiceTool(QMainWindow):
         def _progress(pct):
             self.progress_signal.emit(int(pct))
 
+        snapshot = getattr(self, '_learning_snapshot', None)
+        profile = None
+        source_sample = None
+        if snapshot and snapshot[0] and snapshot[0] == self._bios_file_stamp(self.current_bios_file):
+            profile, source_sample = snapshot[1:]
         result = smart_repair_engine.run_smart_repair(
             bios_path        = str(self.current_bios_file),
             mea_meta         = mea_meta,
+            learning_profile = profile,
+            learning_source  = source_sample,
             log_cb           = self.log_to_terminal,
             progress_cb      = _progress,
             deliver_to_final = True,
@@ -10258,6 +10277,7 @@ class BiosServiceTool(QMainWindow):
         self.status_text_signal.emit("Reading Firmware Image...")
         self.overlay_log_signal.emit(f"Ingesting {os.path.basename(file_path)}...")
 
+        self._learning_snapshot = None
         self.current_bios_file = str(file_path)
         request = (self.current_bios_file, object())
         self._bios_load_request = request
@@ -10406,6 +10426,8 @@ class BiosServiceTool(QMainWindow):
                     self.log_to_terminal("[SUCCESS] ALL ANALYSES COMPLETE")
                     self.log_to_terminal("-" * 30)
 
+                    learning_meta = None
+                    suggested_tool = None
                     try:
                         fit_target_ver = None
                         fit_chipset_hint = None
@@ -10415,6 +10437,7 @@ class BiosServiceTool(QMainWindow):
                             from R1_CSME_Analyzer.r1_csme_parser import R1CSMEAnalyzer
                             r1_res = R1CSMEAnalyzer(file_path).parse()
                             if r1_res:
+                                learning_meta = r1_res
                                 fit_chipset_hint = r1_res.get("chipset")
                                 fitc_cand = r1_res.get("fitc_ver")
                                 if fitc_cand and fitc_cand not in ("N/A", "Unknown", None, ""):
@@ -10430,6 +10453,7 @@ class BiosServiceTool(QMainWindow):
                             mea_hist = getattr(self, 'mea_history', '')
                             if mea_hist:
                                 mea_meta = parse_mea_output(mea_hist)
+                                learning_meta = learning_meta or mea_meta
                                 fit_target_ver = mea_meta.get("fitc_ver") or mea_meta.get("version") or mea_meta.get("Version")
                                 if not fit_chipset_hint:
                                     fit_chipset_hint = mea_meta.get("chipset")
@@ -10437,7 +10461,10 @@ class BiosServiceTool(QMainWindow):
                         if fit_target_ver:
                             from fit_automator import find_fit_candidates
                             cands = find_fit_candidates(fit_target_ver, chipset_hint=fit_chipset_hint)
+                            preview = learning.fingerprint(brand, len(raw_data), metadata.get('regions'), learning_meta)
+                            cands = learning.rank_fit(cands, preview=preview)
                             if cands:
+                                suggested_tool = cands[0][1]
                                 best_tool = Path(cands[0][1]).parent.name
                                 self.log_to_terminal(f"[INFO] Engine Match: {best_tool} (Ready for Analog FIT Clean/Rebuild)")
                     except Exception:
@@ -10448,6 +10475,8 @@ class BiosServiceTool(QMainWindow):
                         
                     # Setup region patch interactions
                     regions = metadata.get("regions")
+                    observed = learning.analysis(brand, len(raw_data), regions, learning_meta, suggested_tool)
+                    self._learning_snapshot = (analysis_stamp, observed, learning.sample_id(raw_data))
                     if regions and isinstance(regions, dict) and any(regions.values()):
                         self.current_regions_map = regions
                         self._csme_source_stamp = analysis_stamp
