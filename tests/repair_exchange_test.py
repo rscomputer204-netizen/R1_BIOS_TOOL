@@ -161,6 +161,76 @@ class ExchangeTests(unittest.TestCase):
         self.assertTrue(rows[0][9])
         self.assertEqual(len(rows[0][-1]), 3)
 
+    def test_online_release_lists_profiles_without_local_sessions(self):
+        self.export()
+        preview = admin.import_knowledge(self.package, self.temp)
+        admin.import_knowledge(self.package, self.temp, preview['digest'])
+        with patch.object(learning, 'get_app_root', return_value=str(self.temp)):
+            profiles, results, rows = exchange.online_history()
+            self.assertEqual((profiles, results), (1, 2))
+            self.assertEqual(rows[0][1:4], ('HP', '15.0.23.1706', 1))
+            self.assertEqual(rows[0][-1][0], ('15.0.30.1716', 'native', 1, 0))
+            self.assertEqual(exchange.history()[0], 0)
+            with self.assertRaises(ValueError):
+                exchange.export_data(self.temp / 'no_online_export.r1repair')
+            old = json.loads(admin.release_bytes(self.temp))
+            old.pop('labels')
+            old['schema'] = 1
+            (self.temp / learning.SHARED_NAME).write_text(json.dumps(old), encoding='utf-8')
+            self.assertEqual(exchange.online_history()[0], 1)
+            self.assertEqual(exchange.online_history()[2][0][1], '')
+
+    def test_brand_catalog_backfills_and_filters_before_paging(self):
+        for brand, version in [('HP', '15.0.23.1706'), ('Dell', '15.0.23.1706'),
+                               ('Dell', '16.1.2.3'), ('', '15.0.23.1706')]:
+            self.profile['brand'] = brand.upper()
+            self.profile['version'] = version
+            self.record()
+        with exchange.database() as db:
+            db.execute('DELETE FROM repair_profiles')
+            db.execute('DELETE FROM repair_migrations')
+        self.assertEqual(exchange.available_brands(), ['DELL', 'HP', 'UNKNOWN'])
+        self.assertEqual(exchange.history(brand='Dell')[0], 2)
+        self.assertEqual(exchange.history(brand='DELL', version='15.0')[0], 1)
+        self.assertEqual(exchange.history(brand='UNKNOWN')[0], 1)
+        self.assertEqual(exchange.history(brand='HP', version='16.1')[0], 0)
+        self.assertEqual(exchange.history(version="' OR 1=1 --")[0], 0)
+        with patch.object(exchange, 'PAGE', 1):
+            for page in (0, 1):
+                count, outputs, _, rows = exchange.history(page, 'DELL')
+                self.assertEqual((count, outputs, len(rows), rows[0][1]), (2, 2, 1, 'DELL'))
+        with exchange.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM repair_profiles').fetchone()[0], 4)
+            self.assertEqual(db.execute('SELECT count(*) FROM sessions').fetchone()[0], 4)
+
+    def test_online_brand_filters_are_independent(self):
+        self.record()
+        self.profile['brand'] = 'DELL'
+        self.record()
+        exchange.export_data(self.package)
+        preview = admin.import_knowledge(self.package, self.temp)
+        admin.import_knowledge(self.package, self.temp, preview['digest'])
+        with patch.object(learning, 'get_app_root', return_value=str(self.temp)):
+            self.assertEqual(exchange.available_brands(True), ['DELL', 'HP'])
+            count, results, rows = exchange.online_history(brand='HP', version='23.1706')
+            self.assertEqual((count, results, rows[0][1]), (1, 2, 'HP'))
+            self.assertEqual(exchange.online_history(brand='Dell')[2][0][1], 'DELL')
+            self.assertEqual(exchange.online_history(brand='ASUS')[0], 0)
+            self.assertEqual(exchange.online_history(version='16.1')[0], 0)
+
+    def test_unknown_brand_and_mismatched_labels_cannot_change_ranking(self):
+        self.export()
+        preview = admin.import_knowledge(self.package, self.temp)
+        admin.import_knowledge(self.package, self.temp, preview['digest'])
+        data = json.loads(admin.release_bytes(self.temp))
+        profile_id = data['votes'][0][0]
+        data['labels'][profile_id][0] = 'DELL'
+        (self.temp / learning.SHARED_NAME).write_text(json.dumps(data), encoding='utf-8')
+        with patch.object(learning, 'get_app_root', return_value=str(self.temp)):
+            self.assertEqual(learning.rank_fit(self.tools, preview=self.profile), self.tools)
+            self.assertFalse(learning._usable(dict(self.profile, brand='GENERIC')))
+            self.assertFalse(learning._usable(dict(self.profile, brand='UNKNOWN')))
+
     def test_settings_and_history_panel(self):
         from PySide6.QtWidgets import QApplication
         from main import SettingsDialog
@@ -185,6 +255,37 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(panel.table.rowCount(), 1)
         self.assertIn('237', panel.details.toPlainText())
         self.assertIn('15.0.30.1716', panel.details.toPlainText())
+        exchange.export_data(self.package)
+        preview = admin.import_knowledge(self.package, self.temp)
+        admin.import_knowledge(self.package, self.temp, preview['digest'])
+        self.enterContext(patch.object(learning, 'get_app_root', return_value=str(self.temp)))
+        for button, expected in [(panel.online_btn, 'Online'), (panel.local_btn, 'Local')]:
+            button.click()
+            end = time.monotonic() + 6
+            while panel.job and time.monotonic() < end:
+                app.processEvents()
+                time.sleep(0.005)
+            self.assertIsNone(panel.job)
+            self.assertEqual(panel.table.rowCount(), 1)
+            last_column = panel.table.columnCount() - 1
+            self.assertEqual(panel.table.item(0, last_column).text(), expected)
+            self.assertEqual(panel.export_btn.isVisible(), expected == 'Local')
+            self.assertIn('15.0.30.1716', panel.details.toPlainText())
+            self.assertEqual(panel.brand_box.itemData(1), 'HP')
+            panel.brand_box.setCurrentIndex(1)
+            end = time.monotonic() + 5
+            while panel.job and time.monotonic() < end:
+                app.processEvents()
+                time.sleep(0.005)
+            self.assertEqual(panel.total, 1)
+            panel.version_box.setText('99.0')
+            panel.filter_changed()
+            end = time.monotonic() + 5
+            while panel.job and time.monotonic() < end:
+                app.processEvents()
+                time.sleep(0.005)
+            self.assertEqual(panel.table.rowCount(), 0)
+            self.assertIn('No matches', panel.status.text())
         panel.reject()
         settings.reject()
         settings.deleteLater()

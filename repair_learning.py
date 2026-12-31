@@ -18,6 +18,11 @@ from path_utils import get_app_root
 
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS repair_profiles (
+    profile_key TEXT PRIMARY KEY, brand TEXT NOT NULL, me_version TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS brand_version ON repair_profiles(brand, me_version);
+CREATE TABLE IF NOT EXISTS repair_migrations (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, started_ms INTEGER, kind TEXT, profile_key TEXT,
     profile_json TEXT, components_json TEXT, result TEXT, method TEXT,
@@ -98,6 +103,9 @@ def save_session(db, item, imported=False):
          event['elapsed_ms'])
         for index, event in enumerate(item['attempts'], 1)))
     if item['kind'] == 'repair':
+        db.execute('INSERT OR IGNORE INTO repair_profiles VALUES (?,?,?)',
+                   (_key(profile), brand_group(item['profile'].get('brand')),
+                    item['profile'].get('version') or ''))
         stamps = item.get('tool_stamps', {})
         # Every local repair needs a file identity, even when FIT succeeded
         # on the first pass. A blank tool stamp never authorizes a retry skip.
@@ -375,8 +383,16 @@ def exception(exc):
 
 # Re-ranking never supplies an executable path. It only reorders the current
 # compatible list, leaving all original candidates available for retry.
+def brand_group(value):
+    """Use the detector's normalized brand, never a filename or model hint."""
+    name = _technical(value)
+    if name in ('', 'N/A', 'UNKNOWN', 'GENERIC', 'OTHER', 'UNIDENTIFIED', 'UNKNOWN BRAND'):
+        return 'UNKNOWN'
+    return name
+
+
 def _usable(profile):
-    return (all(profile.get(field) for field in (
+    return (brand_group(profile.get('brand')) != 'UNKNOWN' and all(profile.get(field) for field in (
         'version', 'sku', 'chipset', 'brand', 'image_size', 'regions'))
         and re.fullmatch(r'\d+\.\d+\.\d+\.\d+', profile['version']) is not None)
 
@@ -465,11 +481,50 @@ RELEASE_DIGEST = ''
 MAX_SHARED = 64 * 1024 * 1024
 
 
-def parse_shared(data):
+_PUBLIC_BRANDS = {
+    'HP', 'DELL', 'LENOVO', 'ASUS', 'ACER', 'MSI', 'GIGABYTE', 'APPLE', 'SAMSUNG',
+    'MICROSOFT', 'SURFACE', 'TOSHIBA', 'SONY', 'FUJITSU', 'HUAWEI', 'INTEL', 'WALTON',
+    'PANASONIC', 'LG', 'RAZER', 'ASROCK', 'BIOSTAR', 'HASEE', 'XIAOMI', 'CLEVO',
+}
+
+
+class SharedProfiles(dict):
+    """Release cache: one exact-key map for ranking, plus grouped keys for the UI."""
+    def __init__(self, votes, labels):
+        super().__init__()
+        self.by_brand = {}
+        for (profile, sample, stage, tool, package), vote in votes.items():
+            self.setdefault(profile, {})[sample, stage, tool, package] = vote
+        for key in sorted(self, key=lambda item: (*labels.get(item, ['', '']), item)):
+            brand = brand_group(labels.get(key, ['', ''])[0])
+            self.by_brand.setdefault(brand, []).append(key)
+
+
+def public_labels(record):
+    """Allowlist only public hardware labels, never identifiers, paths or log text."""
+    hardware = record['profile']
+    brand = hardware.get('brand', '')
+    if brand not in _PUBLIC_BRANDS:
+        brand = ''
+    version = hardware.get('version', '')
+    if not _VERSION.fullmatch(version):
+        version = ''
+    labels = {_key(_encode(hardware)): [brand, version]}
+    for event in record['attempts']:
+        tool_version = event['tool_version'].strip()
+        if re.fullmatch(r'\d+(?:\.\d+){1,3}(?: r\d+)?', tool_version, re.I):
+            labels[event['tool_id']] = tool_version
+    return labels
+
+
+def parse_shared(data, *, with_labels=False):
     if len(data) > MAX_SHARED:
         raise ValueError('Smart Repair knowledge exceeds the release size limit.')
     obj = json.loads(data)
-    if not isinstance(obj, dict) or set(obj) != {'schema', 'votes'} or obj['schema'] != 1:
+    if not isinstance(obj, dict) or obj.get('schema') not in (1, 2):
+        raise ValueError('Unsupported Smart Repair knowledge format.')
+    expected = {'schema', 'votes'} if obj['schema'] == 1 else {'schema', 'votes', 'labels'}
+    if set(obj) != expected:
         raise ValueError('Unsupported Smart Repair knowledge format.')
     if not isinstance(obj['votes'], list):
         raise ValueError('Invalid Smart Repair knowledge list.')
@@ -489,33 +544,53 @@ def parse_shared(data):
         if key in result or type(vote) is not int or vote not in (-1, 1):
             raise ValueError('Duplicate or invalid knowledge vote.')
         result[key] = vote
-    return result
+    labels = obj.get('labels', {})
+    if not isinstance(labels, dict):
+        raise ValueError('Invalid Smart Repair labels.')
+    profiles = {key[0] for key in result}
+    tools = {key[3] for key in result}
+    for key, value in labels.items():
+        if key in profiles and isinstance(value, list) and len(value) == 2:
+            brand, version = value
+            if (brand == '' or brand in _PUBLIC_BRANDS) and (version == '' or _VERSION.fullmatch(version)):
+                continue
+        if key in tools and isinstance(value, str) and re.fullmatch(r'\d+(?:\.\d+){1,3}(?: r\d+)?', value, re.I):
+            continue
+        raise ValueError('Invalid Smart Repair label.')
+    return (result, labels) if with_labels else result
 
 
 @functools.lru_cache(maxsize=1)
 def _shared_index(path, modified, size, digest):
     if size > MAX_SHARED:
-        return {}
+        raise ValueError('Smart Repair knowledge exceeds the release size limit.')
     raw = path.read_bytes()
     if digest and hashlib.sha256(raw).hexdigest() != digest:
-        return {}
-    index = {}
-    for (profile, sample, stage, tool, package), vote in parse_shared(raw).items():
-        index.setdefault(profile, {})[sample, stage, tool, package] = vote
-    return index
+        raise ValueError('Online knowledge did not pass the update integrity check.')
+    votes, labels = parse_shared(raw, with_labels=True)
+    return SharedProfiles(votes, labels), labels
+
+
+def shared_snapshot():
+    """The Online tab and the ranking engine use the same checked release."""
+    if getattr(sys, 'frozen', False) and not RELEASE_DIGEST:
+        return {}, {}
+    path = Path(get_app_root()) / SHARED_NAME
+    if not path.is_file():
+        return {}, {}
+    info = path.stat()
+    return _shared_index(path, info.st_mtime_ns, info.st_size, RELEASE_DIGEST)
 
 
 @_safe
-def shared_votes(profile_key):
-    if getattr(sys, 'frozen', False) and not RELEASE_DIGEST:
-        return {}
-    path = Path(get_app_root()) / SHARED_NAME
-    if not path.is_file():
-        return {}
-    info = path.stat()
-    index = _shared_index(path, info.st_mtime_ns, info.st_size, RELEASE_DIGEST)
+def shared_votes(profile_key, expected_brand=None):
+    index, labels = shared_snapshot()
+    if expected_brand is not None:
+        brand = labels.get(profile_key, ['', ''])[0]
+        # Older releases have no labels; their exact key already includes the brand.
+        if brand and brand_group(brand) != brand_group(expected_brand):
+            return {}
     return index.get(profile_key, {})
-
 
 
 def _profile_keys(profile):
@@ -643,9 +718,9 @@ def _history(profile):
             if row_key in keys and stamp >= rows.get(identity, (-1, 0))[0]:
                 rows[identity] = stamp, value
     # A local observation supersedes the same distributed sample, never counts twice.
-    combined = dict(shared_votes(key) or {})
+    combined = dict(shared_votes(key, profile['brand']) or {})
     if not combined and len(keys) > 1:
-        combined.update(shared_votes(keys[-1]) or {})
+        combined.update(shared_votes(keys[-1], profile['brand']) or {})
         key = keys[-1]
     for (source, stage, tool, package), (_, value) in rows.items():
         combined[_key(key + ':' + source), stage, tool, package] = value

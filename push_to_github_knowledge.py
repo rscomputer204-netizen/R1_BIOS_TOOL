@@ -26,7 +26,7 @@ def import_knowledge(client_file, folder, approval=None):
     """Preview or atomically commit the union of eligible, distinct observations."""
     original = release_bytes(folder)
     digest = hashlib.sha256(original)
-    votes = learning.parse_shared(original)
+    votes, labels = learning.parse_shared(original, with_labels=True)
     seen = set()
     size = 0
     new = 0
@@ -53,12 +53,16 @@ def import_knowledge(client_file, folder, approval=None):
             if not observations:
                 ineligible += 1
                 continue
+            public = learning.public_labels(record)
             for profile, sample, stage, tool, package, value, _ in observations:
                 key = (profile, learning._key(profile + ':' + sample), stage, tool, package)
                 if key in votes:
                     skipped += 1
                     continue
                 votes[key] = value
+                for identity in (profile, tool):
+                    if identity in public:
+                        labels[identity] = public[identity]
                 new += 1
     exchange._check(seen)
     summary = dict(digest=digest.hexdigest(), sessions=len(seen), new=new,
@@ -69,7 +73,11 @@ def import_knowledge(client_file, folder, approval=None):
         raise ValueError('The client file or release changed after preview. Please review again.')
     if not new:
         return summary
-    content = {'schema': 1, 'votes': [[*key, votes[key]] for key in sorted(votes)]}
+    content = {
+        'schema': 2,
+        'votes': [[*key, votes[key]] for key in sorted(votes)],
+        'labels': labels,
+    }
     data = learning._encode(content).encode('utf-8')
     learning.parse_shared(data)
     temp = None

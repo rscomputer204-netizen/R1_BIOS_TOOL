@@ -48,7 +48,7 @@ WITH repairs AS (
     FROM sessions s
     LEFT JOIN repair_details d ON s.id=d.session_id
     LEFT JOIN local_fit_identity i ON s.id=i.session_id
-    WHERE s.kind='repair'
+    WHERE s.kind='repair' AND COALESCE(d.imported, 0)=0 {scope}
 ), known AS (
     SELECT imported, profile_key, sample, MIN(digest) AS matched
     FROM repairs WHERE digest IS NOT NULL AND sample IS NOT NULL
@@ -76,20 +76,96 @@ ORDER BY s.started_ms DESC, s.id LIMIT ? OFFSET ?
 """
 
 
-def history(page=0):
+def _ensure_catalog(db):
+    """One-time backfill in the history worker; leave old sessions and votes untouched."""
+    if db.execute("SELECT 1 FROM repair_migrations WHERE name='brand_catalog_v1'").fetchone():
+        return
+    records = db.execute("""SELECT profile_key, profile_json FROM sessions
+                            WHERE kind='repair' GROUP BY profile_key""")
+    def entries():
+        for key, raw in records:
+            profile = json.loads(raw)
+            yield key, learning.brand_group(profile.get('brand')), profile.get('version') or ''
+    db.executemany('INSERT OR IGNORE INTO repair_profiles VALUES (?,?,?)', entries())
+    db.execute("INSERT OR IGNORE INTO repair_migrations VALUES ('brand_catalog_v1')")
+
+
+def available_brands(online=False):
+    if online:
+        index, labels = learning.shared_snapshot()
+        if hasattr(index, 'by_brand'):
+            values = index.by_brand.keys()
+        else:
+            values = {learning.brand_group(labels.get(key, ['', ''])[0]) for key in index}
+    else:
+        with database() as db:
+            _ensure_catalog(db)
+            values = [row[0] for row in db.execute("""
+                SELECT DISTINCT p.brand FROM repair_profiles p WHERE EXISTS (
+                    SELECT 1 FROM sessions s LEFT JOIN repair_details d ON s.id=d.session_id
+                    WHERE s.profile_key=p.profile_key AND s.kind='repair' AND COALESCE(d.imported,0)=0
+                )""")]
+    return sorted(values, key=lambda brand: (brand == 'UNKNOWN', brand))
+
+
+def history(page=0, brand='', version=''):
     with database() as db:
         rows = []
         total = outputs = imported = 0
-        for row in db.execute(_HISTORY, (PAGE, page * PAGE)):
+        _ensure_catalog(db)
+        filters = []
+        args = []
+        if brand:
+            filters.append('brand=?')
+            args.append(learning.brand_group(brand))
+        if version.strip():
+            filters.append('instr(me_version, ?) > 0')
+            args.append(version.strip())
+        scope = ''
+        if filters:
+            scope = ('AND s.profile_key IN (SELECT profile_key FROM repair_profiles WHERE '
+                     + ' AND '.join(filters) + ')')
+        statement = _HISTORY.format(scope=scope)
+        for row in db.execute(statement, (*args, PAGE, page * PAGE)):
             total, outputs, imported = row['total'], row['outputs'], row['imported_count']
             profile = json.loads(row['profile_json'])
             attempts = db.execute('SELECT stage, tool_version, outcome, error_codes FROM attempts '
                                   'WHERE session_id=? ORDER BY sequence', (row['evidence_id'],)).fetchall()
-            rows.append((row['started_ms'], profile.get('brand', ''), profile.get('version', ''),
+            rows.append((row['started_ms'], learning.brand_group(profile.get('brand')), profile.get('version', ''),
                          profile.get('sku', ''), row['method'], row['result'], row['verification'],
                          bool(row['imported']), row['runs'], row['evidence_id'] != row['id'],
                          [tuple(a) for a in attempts]))
         return total, outputs, imported, rows
+
+
+def online_history(page=0, brand='', version=''):
+    """One row per distinct firmware profile, with per-tool counts in details."""
+    index, labels = learning.shared_snapshot()
+    if brand and hasattr(index, 'by_brand'):
+        keys = index.by_brand.get(learning.brand_group(brand), ())
+    else:
+        keys = sorted(index, key=lambda key: (*labels.get(key, ['', '']), key))
+        if brand:
+            keys = [key for key in keys if learning.brand_group(labels.get(key, ['', ''])[0])
+                    == learning.brand_group(brand)]
+    if version.strip():
+        keys = [key for key in keys if version.strip() in labels.get(key, ['', ''])[1]]
+    rows = []
+    for key in keys[page * PAGE:(page + 1) * PAGE]:
+        brand, version = labels.get(key, ['', ''])
+        totals = {}
+        samples = set()
+        for (sample, stage, tool, package), vote in index[key].items():
+            samples.add(sample)
+            counts = totals.setdefault((tool, stage, package), [0, 0])
+            counts[0 if vote == 1 else 1] += 1
+        attempts = []
+        for (tool, stage, package), (passed, failed) in totals.items():
+            name = labels.get(tool, '#' + tool[:8])
+            attempts.append((name, stage, passed, failed))
+        attempts.sort(key=lambda entry: (-entry[2], entry[3], entry[0]))
+        rows.append((key[:8], brand, version, len(samples), attempts))
+    return len(keys), sum(len(index[key]) for key in keys), rows
 
 
 def _record(db, row):
@@ -129,8 +205,8 @@ def _validate(item):
     _check(_identifier(item['id']) and (item['source'] is None or _identifier(item['source'])))
     _check(_number(item['started_ms'], int(time.time() * 1000) + 86400000) and _number(item['elapsed_ms']))
     _check(type(item['valid_output']) is bool and type(item['conflict']) is bool)
-    _check(item['result'] in ('output_reported', 'failed', 'exception', 'halted'))
-    _check(item['method'] in ('none', 'native_fit', 'manual_hex', 'surgical_configured',
+    _check(item['result'] in ('output_reported', 'failed', 'exception', 'halted', 'layout_validated'))
+    _check(item['method'] in ('none', 'native_fit', 'fit_decompose', 'manual_hex', 'surgical_configured',
                               'surgical_modern', 'runtime_reset', 'me_replacement'))
     _check(re.fullmatch('[A-Za-z0-9_ ()-]{1,64}', item['verification']) and _version(item['output_version']))
     profile = item['profile']
