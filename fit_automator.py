@@ -567,6 +567,12 @@ def execute_fit_decompile(bios_path, version_string, workspace_dir, terminal_cal
             print_terminal_log(terminal_callback, f"[INFO] Matching FIT Tool by FITC Version: {target_ver}")
         candidates = find_fit_candidates(target_ver, external_dir, chipset_hint)
         candidates = learning.rank_fit(candidates, 'extract', mea_data)
+        if learning.reuse_failed_set(candidates, 'decompose', mea_data):
+            print_terminal_log(
+                terminal_callback,
+                f"[INFO] Smart Repair: skipped {len(candidates)} previously rejected FIT tools (extract)."
+            )
+            return None
         if not candidates:
             print_terminal_log(terminal_callback, f"[ERROR] No Intel FIT found for version {target_ver}.", "ERROR")
             return None
@@ -712,6 +718,12 @@ def execute_fit_rebuild(corrupt_bios_path, clean_paths_dict, version_string, out
             print_terminal_log(terminal_callback, f"[INFO] Matching FIT Rebuild Tool by FITC Version: {target_ver}")
         candidates = find_fit_candidates(target_ver, external_dir, chipset_hint)
         candidates = learning.rank_fit(candidates, 'native', mea_data)
+        if learning.reuse_failed_set(candidates, 'native_decompose', mea_data):
+            print_terminal_log(
+                terminal_callback,
+                f"[INFO] Smart Repair: skipped {len(candidates)} previously rejected FIT tools (native)."
+            )
+            return False
         if not candidates:
             print_terminal_log(terminal_callback, f"[ERROR] No Intel FIT found for version {target_ver}.", "ERROR")
             return False

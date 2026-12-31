@@ -366,7 +366,7 @@ def run_surgical_modern_repair(bios_path, repair_set, version_string, output_pat
             decomp_res = execute_fit_decompile(str(bios_path), orig_version, str(temp_decomp_dir), log_cb, custom_fit_exe=custom_fit_exe)
             
             if not decomp_res:
-                log_cb("[WARN] Flash Image Tool (FIT) was unable to decompile this firmware image (Error 179 / Decompose Failure).")
+                log_cb("[WARN] FIT decomposition unavailable. No FIT rebuild was performed.")
                 log_cb("[ACTION] Switching automatically to Direct Hex Injection (Cut & Paste System)...")
                 inj_ok = manual_hex_repair(bios_path, repair_set, output_path, log_cb)
                 if inj_ok:
@@ -1126,7 +1126,7 @@ def _run_smart_repair_internal(bios_path, mea_meta, log_cb, progress_cb=None, de
             success = run_full_fit_rebuild(bios_path, repair_set, ver_str, out_path, log_cb, custom_fit_exe=custom_fit_exe)
 
             if not success:
-                log_cb("[WARN] Intel FIT engine could not rebuild (buffer overflow / non-standard layout). Automatically falling back to Surgical Engine...")
+                log_cb("[INFO] Native FIT rebuild unavailable. Checking alternative repair method...")
                 if major >= 15:
                     success = run_surgical_modern_repair(
                         bios_path, repair_set, mea_meta["version"], out_path, log_cb,
@@ -1149,6 +1149,7 @@ def _run_smart_repair_internal(bios_path, mea_meta, log_cb, progress_cb=None, de
     # ── FINALIZE ─────────────────────────────────────────────────────────────────
     if success:
         result.update({"success": True, "output_path": out_path, "status": "Cleaned"})
+        result['runtime_only'] = learning.runtime_only()
         if deliver_to_final:
             final_path = str(get_paths()["final_dir"] / out_name)
             get_paths()["final_dir"].mkdir(parents=True, exist_ok=True)
@@ -1164,8 +1165,11 @@ def _run_smart_repair_internal(bios_path, mea_meta, log_cb, progress_cb=None, de
                 log_cb(f"[SUCCESS] [OK] File System State: Configured (Factory Clean State - v{final_meta.get('version', '')}, {final_meta.get('sku', '')})")
             else:
                 ver_str = f" ({final_meta.get('version', '')})" if final_meta.get('version') else ""
-                log_cb(f"[SUCCESS] [OK] File System State: {fs_state or 'Configured'}{ver_str}")
-            log_cb("[SUCCESS] Full CSME Clean & Rebuild Complete!")
+                log_cb(f"[WARN] File System State: {fs_state or 'Unknown'}{ver_str}")
+            if result.get('runtime_only'):
+                log_cb("[INFO] ME runtime reset completed without a FIT rebuild.")
+            else:
+                log_cb("[SUCCESS] Full CSME Clean & Rebuild Complete!")
         log_repair_event("SUCCESS", mea_meta, repair_set)
     else:
         log_repair_event("FAILED", mea_meta, repair_set, error_msg="Pipeline failed")

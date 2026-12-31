@@ -27,6 +27,11 @@ CREATE TABLE IF NOT EXISTS repair_details (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     sample TEXT, valid_output INTEGER, conflict INTEGER, imported INTEGER
 );
+CREATE INDEX IF NOT EXISTS by_local_sample ON repair_details(sample);
+CREATE TABLE IF NOT EXISTS local_fit_identity (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    digest TEXT NOT NULL, tool_stamp TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS repair_dates ON sessions(kind, started_ms DESC);
 CREATE INDEX IF NOT EXISTS by_profile ON sessions(profile_key, kind);
 CREATE TABLE IF NOT EXISTS attempts (
@@ -93,6 +98,11 @@ def save_session(db, item, imported=False):
          event['elapsed_ms'])
         for index, event in enumerate(item['attempts'], 1)))
     if item['kind'] == 'repair':
+        stamps = item.get('tool_stamps', {})
+        if (item.get('digest') and not imported and stamps.get('native_decompose')
+                and stamps.get('decompose') == stamps.get('native_decompose')):
+            db.execute('INSERT INTO local_fit_identity VALUES (?,?,?)',
+                       (item['id'], item['digest'], stamps['native_decompose']))
         db.execute('INSERT INTO repair_details VALUES (?,?,?,?,?)', (
             item['id'], item.get('source'), int(bool(item.get('valid_output'))),
             int(bool(item.get('conflict'))), int(imported)))
@@ -236,8 +246,12 @@ def _start(meta, profile, source):
 
 def observe_repair(func):
     @functools.wraps(func)
-    def observed(bios_path, mea_meta, *args, learning_profile=None, learning_source=None, **kwargs):
+    def observed(bios_path, mea_meta, *args, learning_profile=None, learning_source=None,
+                 learning_digest=None, learning_repeat=None, **kwargs):
         session = _start(mea_meta, learning_profile, learning_source)
+        if session is not None:
+            session.update(digest=learning_digest, repeat=learning_repeat,
+                           manual_input=bool(kwargs.get('manual_components')))
         token = _current.set(session)
         try:
             result = func(bios_path, mea_meta, *args, **kwargs)
@@ -264,6 +278,9 @@ def _finish(session, result, error):
         if result.get('status') == 'HALTED':
             session['result'] = 'halted'
     end('interrupted')
+    if session.get('cached_rejections') and not session['attempts']:
+        # Keep original evidence discoverable without creating artificial retries.
+        session['source'] = None
     session['votes'] = _safe(_votes)(session) or []
     session.pop('history', None)
     session['elapsed_ms'] = (time.monotonic_ns() - session['start']) // 1_000_000
@@ -496,13 +513,116 @@ def shared_votes(profile_key):
     return index.get(profile_key, {})
 
 
+
+def _profile_keys(profile):
+    # Main analysis can omit type while the repair parser supplies EXTRACTED.
+    # Never combine different explicit image types.
+    primary = _key(_encode(profile))
+    if profile.get('type') not in (None, '', 'EXTRACTED'):
+        return (primary,)
+    alternate = dict(profile)
+    if alternate.get('type'):
+        alternate.pop('type')
+    else:
+        alternate['type'] = 'EXTRACTED'
+    return primary, _key(_encode(alternate))
+
+
+@_safe
+def file_identity(raw):
+    return hashlib.sha256(memoryview(raw)).hexdigest()
+
+
+@_safe
+def previous_rejection(profile, sample, digest):
+    """Local evidence only. Shared votes cannot authorize skipping a FIT run."""
+    import sqlite3
+    from contextlib import closing
+    if not profile or not _usable(profile) or not sample or not digest:
+        return None
+    path = _recorder.path or database_path()
+    if not path.is_file():
+        return None
+    keys = _profile_keys(profile)
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+        row = db.execute(
+            'SELECT s.id,s.started_ms,s.components_json,s.method,s.result,s.verification,'
+            'd.valid_output,d.conflict,d.imported,s.output_version FROM repair_details d '
+            "JOIN sessions s ON s.id=d.session_id WHERE d.sample=? AND s.kind='repair' "
+            'AND s.profile_key IN (?,?) ORDER BY s.started_ms DESC LIMIT 1',
+            (sample, keys[0], keys[-1])).fetchone()
+        if not row or row[3:] != ('runtime_reset', 'output_reported', 'CONFIGURED', 1, 0, 0, profile['version']):
+            return None
+        tools = {'native_decompose': set(), 'decompose': set()}
+        for stage, tool, outcome, code, errors, manual in db.execute(
+                'SELECT stage,tool_id,outcome,exit_code,error_codes,manual FROM attempts WHERE session_id=?',
+                (row[0],)):
+            expected = {'native_decompose': 'decompose_failed', 'decompose': 'missing_config'}
+            reasons = {60683: '237', 60427: '236'}
+            if (manual or expected.get(stage) != outcome or code not in reasons
+                    or reasons[code] not in json.loads(errors)):
+                return None
+            tools[stage].add(tool)
+        if not tools['decompose'] or tools['decompose'] != tools['native_decompose']:
+            return None
+        saved = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='local_fit_identity'").fetchone():
+            saved = db.execute('SELECT digest,tool_stamp FROM local_fit_identity WHERE session_id=?',
+                               (row[0],)).fetchone()
+        if saved and saved[0] != digest:
+            return None
+        return dict(tools=tools['decompose'], package=json.loads(row[2])['ME']['id'],
+                    stamp=saved[1] if saved else None, legacy=not saved, started=row[1],
+                    sample=sample, digest=digest, keys=keys)
+
+
+@_safe
+def reuse_failed_set(candidates, stage, meta):
+    session = _current.get()
+    if not session or not candidates or session['conflict'] or session.get('manual_input'):
+        return False
+    if any(session['profile'].get(k, v) != v for k, v in _metadata(meta).items()):
+        return False
+    state = []
+    ids = set()
+    latest = 0
+    for _, path in candidates:
+        info = Path(path).stat()
+        identity = _tool(path)['id']
+        ids.add(identity)
+        latest = max(latest, info.st_mtime_ns // 1_000_000)
+        state.append((identity, info.st_size, info.st_mtime_ns))
+    stamp = _key(_encode(sorted(state)))
+    session.setdefault('tool_stamps', {})[stage] = stamp
+    plan = session.get('repeat')
+    if not plan or ids != plan['tools'] or len(ids) != len(candidates):
+        return False
+    if (session['source'] != plan['sample'] or session.get('digest') != plan['digest']
+            or _key(_encode(session['profile'])) not in plan['keys']
+            or session['components'].get('ME', {}).get('id') != plan['package']):
+        return False
+    if plan['legacy']:
+        if not plan.get('approved') or latest > plan['started']:
+            return False
+    elif stamp != plan['stamp']:
+        return False
+    if stage == 'decompose' and not session.get('native_skipped'):
+        return False
+    if stage == 'native_decompose':
+        session['native_skipped'] = True
+    # Mark a cached decision separately. It is not a new failed FIT attempt.
+    session['cached_rejections'] = True
+    return True
+
+
 @_safe
 def _history(profile):
     if not _usable(profile):
         return None
     import sqlite3
     from contextlib import closing
-    key = _key(_encode(profile))
+    keys = _profile_keys(profile)
+    key = keys[0]
     writer = _recorder
     with writer.lock:
         recent = tuple(writer.recent)
@@ -514,15 +634,18 @@ def _history(profile):
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_votes'").fetchone():
                 for src, stage, tool, package, value, stamp in db.execute(
                         'SELECT source, stage, tool, package, vote, stamp FROM learning_votes '
-                        'WHERE profile=? ORDER BY stamp DESC LIMIT 2048', (key,)):
-                    rows[src, stage, tool, package] = stamp, value
+                        'WHERE profile IN (?,?) ORDER BY stamp DESC LIMIT 2048', (key, keys[-1])):
+                    rows.setdefault((src, stage, tool, package), (stamp, value))
     for group in recent:
         for row_key, src, stage, tool, package, value, stamp in group:
             identity = (src, stage, tool, package)
-            if row_key == key and stamp >= rows.get(identity, (-1, 0))[0]:
+            if row_key in keys and stamp >= rows.get(identity, (-1, 0))[0]:
                 rows[identity] = stamp, value
     # A local observation supersedes the same distributed sample, never counts twice.
     combined = dict(shared_votes(key) or {})
+    if not combined and len(keys) > 1:
+        combined.update(shared_votes(keys[-1]) or {})
+        key = keys[-1]
     for (source, stage, tool, package), (_, value) in rows.items():
         combined[_key(key + ':' + source), stage, tool, package] = value
     totals = {}
@@ -616,3 +739,7 @@ def package_query():
     if session and session.get('history') and not session.get('conflict'):
         profile = session['profile']
         return profile.get('fitc_ver') or profile['version'], profile['chipset']
+
+
+def runtime_only():
+    return (_current.get() or {}).get('method') == 'runtime_reset'

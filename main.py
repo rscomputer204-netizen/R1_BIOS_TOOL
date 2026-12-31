@@ -8197,7 +8197,7 @@ class BiosServiceTool(QMainWindow):
         
 
 
-    def automated_repair_bios(self, manual_components=None):
+    def automated_repair_bios(self, manual_components=None, repeat_plan=None):
         """
         Full automated BIOS repair via Smart Repair Engine.
         Replaces old manual pipeline - supports all ME versions,
@@ -8239,13 +8239,16 @@ class BiosServiceTool(QMainWindow):
         snapshot = getattr(self, '_learning_snapshot', None)
         profile = None
         source_sample = None
+        source_digest = None
         if snapshot and snapshot[0] and snapshot[0] == self._bios_file_stamp(self.current_bios_file):
-            profile, source_sample = snapshot[1:]
+            profile, source_sample, source_digest = snapshot[1:]
         result = smart_repair_engine.run_smart_repair(
             bios_path        = str(self.current_bios_file),
             mea_meta         = mea_meta,
             learning_profile = profile,
             learning_source  = source_sample,
+            learning_digest  = source_digest,
+            learning_repeat  = repeat_plan if not manual_components else None,
             log_cb           = self.log_to_terminal,
             progress_cb      = _progress,
             deliver_to_final = True,
@@ -8259,7 +8262,10 @@ class BiosServiceTool(QMainWindow):
 
         if result["success"] and repaired_path and os.path.exists(repaired_path):
             self.log_to_terminal("-" * 30)
-            self.log_to_terminal("[SUCCESS] SMART REPAIR COMPLETE!")
+            if result.get('runtime_only'):
+                self.log_to_terminal("[WARNING] Runtime reset only. Review the output before flashing.")
+            else:
+                self.log_to_terminal("[SUCCESS] SMART REPAIR COMPLETE!")
             if final_path:
                 self.log_to_terminal(
                     f"[INFO] Saved to TESTING_AREA/FINAL BIOS: "
@@ -8283,6 +8289,8 @@ class BiosServiceTool(QMainWindow):
             # Set skip flag to prevent loop on auto-reload
             self.skip_auto_repair = True
             
+            if result.get('runtime_only'):
+                return
             # Trigger auto-save countdown
             success_msg = (
                 "<font color='#00ff41'><b>[INFO] [SUCCESS] Full CSME Clean Completed! ✅</b></font><br>"
@@ -8482,6 +8490,27 @@ class BiosServiceTool(QMainWindow):
         self._execute_me_clean(manual_components=manual_components)
 
     def _execute_me_clean(self, manual_components=None):
+        repeat_plan = None
+        snapshot = getattr(self, '_learning_snapshot', None)
+        if (not manual_components and snapshot and snapshot[0]
+                and snapshot[0] == self._bios_file_stamp(self.current_bios_file)
+                and not getattr(self, 'external_fit_tool_path', None)):
+            repeat_plan = learning.previous_rejection(*snapshot[1:])
+            if repeat_plan and repeat_plan['legacy']:
+                answer = QMessageBox.question(
+                    self, 'Smart Repair | Previous FIT failures',
+                    'All FIT tools rejected a matching BIOS sample. The previous result was a runtime reset, '
+                    'not a verified FIT rebuild. The old record has no full file hash.\n\n'
+                    'Skip those failed attempts and allow the existing fallback for this file?\n'
+                    'Choose No to retry FIT normally.',
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.No
+                )
+                if answer == QMessageBox.Cancel:
+                    return
+                if answer == QMessageBox.Yes:
+                    repeat_plan['approved'] = True
+                else:
+                    repeat_plan = None
         prefix = "MANUAL" if manual_components else "AUTO"
         self.log_to_terminal(f"[ACTION] Starting SMART ME FIX ({prefix}-FIT Pipeline)...")
         self.is_task_running = True
@@ -8491,7 +8520,9 @@ class BiosServiceTool(QMainWindow):
         def _run_fix():
             try:
                 self.progress_signal.emit(40)
-                self.automated_repair_bios(manual_components=manual_components)
+                self.automated_repair_bios(
+                    manual_components=manual_components, repeat_plan=repeat_plan
+                )
                 self.progress_signal.emit(100)
             except Exception as e:
                 self.log_to_terminal(f"[ERROR] Smart ME Fix Failed: {str(e)}")
@@ -10476,7 +10507,9 @@ class BiosServiceTool(QMainWindow):
                     # Setup region patch interactions
                     regions = metadata.get("regions")
                     observed = learning.analysis(brand, len(raw_data), regions, learning_meta, suggested_tool)
-                    self._learning_snapshot = (analysis_stamp, observed, learning.sample_id(raw_data))
+                    self._learning_snapshot = (
+                        analysis_stamp, observed, learning.sample_id(raw_data), learning.file_identity(raw_data)
+                    )
                     if regions and isinstance(regions, dict) and any(regions.values()):
                         self.current_regions_map = regions
                         self._csme_source_stamp = analysis_stamp

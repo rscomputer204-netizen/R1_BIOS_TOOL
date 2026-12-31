@@ -289,3 +289,56 @@ class LearningTests(unittest.TestCase):
         data = b'x' * 65536
         self.assertEqual(learning.sample_id(data), learning.sample_id(memoryview(data)))
         self.assertNotEqual(learning.sample_id(data), learning.sample_id(b'y' + data[1:]))
+
+    def test_exact_repeat_only_with_same_bios_tools_and_package(self):
+        profile = self.analyze()
+        digest = learning.file_identity(b'synthetic-original')
+        sample = learning.sample_id(b'synthetic-original')
+        package = '15.0.55.2751_COR_LP.bin'
+        tool_files = []
+        for number in range(7):
+            exe = self.root / f'{number}. FIT v15.0.35.1951' / 'fit.exe'
+            exe.parent.mkdir()
+            exe.write_bytes(b'fixture')
+            tool_files.append((100 - number, str(exe)))
+
+        @learning.observe_repair
+        def simulate(path, meta, repeated=False):
+            learning.components({'ME': package})
+            for stage, outcome in [('native_decompose', 'decompose_failed'), ('decompose', 'missing_config')]:
+                decision = learning.reuse_failed_set(tool_files, stage, meta)
+                self.assertEqual(bool(decision), repeated)
+                if not decision:
+                    for i, (_, tool) in enumerate(tool_files, 1):
+                        learning.begin(stage, tool, i, 100, meta=dict(meta, type='Extracted'))
+                        learning.process(subprocess.CompletedProcess([], 60683, 'Error 237', ''))
+                        learning.end(outcome)
+            learning.method('runtime_reset')
+            learning.verification(dict(meta, is_valid_me=True, fs_state='Configured'))
+            return {'success': True}
+
+        options = dict(learning_profile=profile, learning_source=sample, learning_digest=digest)
+        simulate(self.source, self.meta, **options)
+        self.assertEqual(self.query('SELECT COUNT(*) FROM attempts'), [(14,)])
+        plan = learning.previous_rejection(profile, sample, digest)
+        self.assertTrue(plan)
+        self.assertFalse(plan['legacy'])
+        self.assertIsNone(learning.previous_rejection(profile, sample, '0' * 64))
+        self.assertIsNone(learning.previous_rejection(dict(profile, brand='DELL'), sample, digest))
+        simulate(self.source, self.meta, repeated=True, learning_repeat=plan, **options)
+        self.assertEqual(self.query('SELECT COUNT(*) FROM attempts'), [(14,)])
+        self.assertEqual(self.query('SELECT COUNT(*) FROM learning_votes'), [(0,)])
+        self.assertTrue(learning.previous_rejection(profile, sample, digest))
+        Path(tool_files[2][1]).write_bytes(b'updated tool')
+        simulate(self.source, self.meta, learning_repeat=plan, **options)
+        self.assertEqual(self.query('SELECT COUNT(*) FROM attempts'), [(28,)])
+
+    def test_legacy_and_preview_type_match(self):
+        profile, candidates, package = self.train()
+        extracted = dict(profile, type='EXTRACTED')
+        self.assertEqual(learning.rank_fit(candidates, preview=extracted), candidates[::-1])
+        self.assertEqual(learning.rank_fit(candidates, preview=dict(profile, type='REGION')), candidates)
+
+    def test_partial_failure_not_reused(self):
+        profile, candidates, package = self.train()
+        self.assertIsNone(learning.previous_rejection(profile, 'input-a', 'a' * 64))
